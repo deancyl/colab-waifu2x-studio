@@ -24,6 +24,7 @@ jobs:
           python -m unittest discover -s tests -v
       - name: Run colab-waifu2x-gui tests
         run: |
+          node --check colab-waifu2x-gui/src/web/app.js
           cd colab-waifu2x-gui
           python -m unittest -v tests/test_tile_sharding.py
-          python -m unittest -v tests/test_gui_app.py -k "not test_real_bridge_adapter_and_logged_in_accounts"
+          python -m unittest -v tests/test_gui_app.py
