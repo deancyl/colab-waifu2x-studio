@@ -1,0 +1,13 @@
+{
+  "name": "colab",
+  "displayName": "Google Colab Bridge & Waifu2x Studio",
+  "description": "Connect Antigravity to one or multiple Google Colab accounts via official OAuth2 and Runtime APIs: manage CPU/GPU/TPU runtimes, execute Python/shell/.ipynb notebooks, transfer files, and dispatch parallel multi-account jobs with Pro-first routing and failover.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "登录并绑定我的 Google Colab 账号，查看当前算力余额和可用状态",
+    "用指定 Colab 账号启动一个 T4 GPU 运行时并执行一段 PyTorch 验证脚本",
+    "同时在我的多个 Colab 账号上并发运行任务并汇总输出结果",
+    "使用 /colab-waifu2x 在 Colab 上进行按架构优化的图片超分、人像精修（GFPGAN/CodeFormer）或 SeedVR2 单步扩散（支持 21 款模型、方案 C 多账号单图动态 Tile 拆块 + T4 竞速、Google Drive 断点续传与本地 GUI）"
+  ]
+}

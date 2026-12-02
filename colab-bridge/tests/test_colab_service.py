@@ -1,0 +1,495 @@
+"""Tests for ColabService runtime lifecycle, execution, notebooks, ephemeral jobs, concurrency, and files."""
+
+import base64
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+
+import nbformat
+from colab_cli.client import (
+    Accelerator,
+    AssignmentVariant,
+    ListedAssignment,
+    PostAssignmentResponse,
+    RuntimeProxyInfo,
+    Shape,
+    TooManyAssignmentsError,
+)
+from colab_cli.consumption import ConsumptionUserInfo
+
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from auth_manager import AuthManager
+from colab_service import ColabService
+from models import AccountRecord, BridgeConfig, ColabBridgeError
+from storage import BridgePaths, StateRepository, TokenStore
+
+
+class FakeColabClient:
+    def __init__(self, account: str, state: Dict[str, Any]) -> None:
+        self.account = account
+        self.state = state
+
+    def get_consumption_user_info(self) -> ConsumptionUserInfo:
+        info = self.state["usage"][self.account]
+        return ConsumptionUserInfo(
+            paidComputeUnitsBalance=info["balance"],
+            consumptionRateHourly=info["rate"],
+            assignmentsCount=len(self.state["assignments"][self.account]),
+        )
+
+    def list_assignments(self) -> List[ListedAssignment]:
+        out = []
+        for ep, meta in self.state["assignments"][self.account].items():
+            out.append(
+                ListedAssignment(
+                    accelerator=meta["accelerator"],
+                    endpoint=ep,
+                    variant=meta["variant"],
+                    machineShape=meta["shape"],
+                    runtimeProxyInfo=RuntimeProxyInfo(
+                        token=meta["token"],
+                        tokenExpiresInSeconds=meta.get("ttl", 3600),
+                        url=meta["url"],
+                    ),
+                )
+            )
+        return out
+
+    def assign(self, notebook_hash, variant=None, accelerator=None, shape=None) -> PostAssignmentResponse:
+        if self.state.get("fail_assign", {}).get(self.account) == "412":
+            raise TooManyAssignmentsError("Too many assignments")
+        idx = self.state["counter"]
+        self.state["counter"] += 1
+        ep = f"m-s-{self.account}-{idx}"
+        acc_enum = accelerator or Accelerator.NONE
+        var_enum = (
+            AssignmentVariant.GPU
+            if acc_enum in (Accelerator.T4, Accelerator.L4, Accelerator.A100, Accelerator.H100, Accelerator.G4)
+            else (AssignmentVariant.TPU if acc_enum in (Accelerator.V5E1, Accelerator.V6E1) else AssignmentVariant.DEFAULT)
+        )
+        token = f"proxy-tok-{self.account}-{idx}"
+        url = f"https://{ep}.prod.colab.dev"
+        self.state["assignments"][self.account][ep] = {
+            "accelerator": acc_enum,
+            "variant": var_enum,
+            "shape": shape or Shape.STANDARD,
+            "token": token,
+            "url": url,
+            "ttl": 3600,
+        }
+        return PostAssignmentResponse(
+            accelerator=acc_enum,
+            endpoint=ep,
+            runtimeProxyInfo=RuntimeProxyInfo(token=token, tokenExpiresInSeconds=3600, url=url),
+            variant=var_enum,
+        )
+
+    def unassign(self, endpoint: str) -> None:
+        self.state["assignments"][self.account].pop(endpoint, None)
+        self.state["unassigned"].append((self.account, endpoint))
+
+
+class FakeRuntime:
+    def __init__(self, state: Dict[str, Any], **kwargs: Any) -> None:
+        self.state = state
+        self.kwargs = kwargs
+        self.stopped = False
+
+    def execute_code(self, code: str, allow_stdin: bool = False, timeout: float = 300) -> List[Dict[str, Any]]:
+        self.state["executed"].append((self.kwargs["url"], code))
+        if self.kwargs.get("on_kernel_started") and not self.kwargs.get("kernel_id"):
+            self.kwargs["on_kernel_started"]("kern-1")
+        if self.kwargs.get("on_session_started") and not self.kwargs.get("session_id"):
+            self.kwargs["on_session_started"]("sess-1")
+        if "RAISE_ERR" in code:
+            return [
+                {
+                    "output_type": "error",
+                    "ename": "RuntimeError",
+                    "evalue": "boom",
+                    "traceback": ["\x1b[31mRuntimeError: boom\x1b[0m"],
+                }
+            ]
+        outputs = [{"output_type": "stream", "name": "stdout", "text": f"OK:{self.kwargs['session_name']}\n"}]
+        if "PLOT_PNG" in code:
+            png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nFAKEPNG").decode("ascii")
+            outputs.append({"output_type": "display_data", "data": {"image/png": png_b64, "text/plain": "<Figure>"}})
+        return outputs
+
+    def restart(self, timeout: float = 60) -> None:
+        self.state["restarted"].append(self.kwargs["session_name"])
+
+    def stop(self, shutdown_kernel: bool = False) -> None:
+        self.stopped = True
+        self.state["ws_closed"].append((self.kwargs["session_name"], shutdown_kernel))
+
+
+class FakeContentsClient:
+    def __init__(self, state: Dict[str, Any], session_rec) -> None:
+        self.state = state
+        self.session_rec = session_rec
+
+    def list_dir(self, path: str) -> Dict[str, Any]:
+        return {
+            "content": [
+                {"name": "train.csv", "path": "train.csv", "type": "file", "size": 12, "last_modified": "2026-11-29T00:00:00Z"}
+            ]
+        }
+
+    def upload(self, local_path: str, remote_path: str) -> Dict[str, Any]:
+        self.state["files"][remote_path] = Path(local_path).read_bytes()
+        return {"path": remote_path}
+
+    def download(self, remote_path: str, local_path: str) -> None:
+        payload = self.state["files"].get(remote_path, b"remote-data")
+        Path(local_path).write_bytes(payload)
+
+
+class ColabServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = BridgePaths(Path(self.tmp.name))
+        self.paths.ensure_dirs()
+        self.repo = StateRepository(self.paths)
+        self.token_store = TokenStore(self.paths.tokens_dir)
+        self.config = BridgeConfig()
+        self.auth = AuthManager(self.paths, self.repo, self.token_store, self.config)
+
+        self.repo.upsert_account(AccountRecord(account="pro_acc", email="pro@example.com", tier="pro", ccu_balance=100.0))
+        self.repo.upsert_account(AccountRecord(account="free_acc", email="free@example.com", tier="free", ccu_balance=0.0))
+        self.token_store.save("pro_acc", {"refresh_token": "r1"})
+        self.token_store.save("free_acc", {"refresh_token": "r2"})
+
+        self.fake_state: Dict[str, Any] = {
+            "counter": 1,
+            "usage": {
+                "pro_acc": {"balance": 100.0, "rate": 1.9, "count": 0},
+                "free_acc": {"balance": 0.0, "rate": 0.0, "count": 0},
+            },
+            "assignments": {"pro_acc": {}, "free_acc": {}},
+            "unassigned": [],
+            "executed": [],
+            "restarted": [],
+            "ws_closed": [],
+            "files": {},
+            "fail_assign": {},
+        }
+
+        self.svc = ColabService(
+            self.paths,
+            self.repo,
+            self.token_store,
+            self.config,
+            self.auth,
+            client_factory=lambda acc: FakeColabClient(acc, self.fake_state),
+            runtime_factory=lambda **kw: FakeRuntime(self.fake_state, **kw),
+            contents_factory=lambda sess: FakeContentsClient(self.fake_state, sess),
+        )
+
+    def tearDown(self) -> None:
+        import time as _time
+
+        for attempt in range(3):
+            try:
+                self.tmp.cleanup()
+                return
+            except OSError:
+                if attempt == 2:
+                    raise
+                _time.sleep(0.05)
+
+    def test_auto_failover_on_412_switches_account(self) -> None:
+        self.svc.config.routing_policy = "pro_first"
+        self.fake_state["fail_assign"]["pro_acc"] = "412"
+        res = self.svc.exec_code("print('hi')", gpu="T4")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["account"], "free_acc")
+        self.assertEqual(len(res["failover_history"]), 1)
+        self.assertEqual(res["failover_history"][0]["account"], "pro_acc")
+        self.assertEqual(res["failover_history"][0]["reason"], "too_many_assignments")
+        # WS was closed without killing the kernel
+        self.assertTrue(any(not shutdown for _, shutdown in self.fake_state["ws_closed"]))
+
+    def test_exec_code_saves_png_and_injects_env(self) -> None:
+        res = self.svc.exec_code("PLOT_PNG", account="pro_acc", env={"MY_FLAG": "1"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["saved_images"]), 1)
+        img_path = Path(res["saved_images"][0])
+        self.assertTrue(img_path.exists())
+        self.assertIn("os.environ['MY_FLAG'] = '1'", self.fake_state["executed"][-1][1])
+
+    def test_exec_file_py_with_bom_and_ipynb_cells(self) -> None:
+        py_file = self.paths.data_dir / "hello.py"
+        py_file.write_bytes(b"\xef\xbb\xbfprint('from py')")
+        py_res = self.svc.exec_file(str(py_file), account="pro_acc")
+        self.assertTrue(py_res["ok"])
+        self.assertIn("print('from py')", self.fake_state["executed"][-1][1])
+
+        nb = nbformat.v4.new_notebook(
+            cells=[
+                nbformat.v4.new_markdown_cell("# Header"),
+                nbformat.v4.new_code_cell("x = 1"),
+                nbformat.v4.new_code_cell("print(x + 1)"),
+            ]
+        )
+        nb_path = self.paths.data_dir / "demo.ipynb"
+        nbformat.write(nb, str(nb_path))
+        nb_res = self.svc.exec_file(str(nb_path), account="pro_acc", save_executed_ipynb=True)
+        self.assertTrue(nb_res["ok"])
+        self.assertEqual(nb_res["cells_executed"], 2)
+        exec_nb = Path(nb_res["executed_ipynb"])
+        self.assertTrue(exec_nb.exists())
+        parsed = json.loads(exec_nb.read_text(encoding="utf-8"))
+        self.assertEqual(len(parsed["cells"][1]["outputs"]), 1)
+
+    def test_run_ephemeral_always_tears_down_even_on_error(self) -> None:
+        local_in = self.paths.data_dir / "input.txt"
+        local_in.write_text("payload-123", encoding="utf-8")
+        res = self.svc.run_ephemeral(
+            code="RAISE_ERR",
+            account="pro_acc",
+            upload_files=[{"local_path": str(local_in), "remote_path": "input.txt"}],
+            download_files=[{"remote_path": "input.txt"}],
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"]["ename"], "RuntimeError")
+        # Ephemeral runtime must be unassigned in finally
+        self.assertEqual(len(self.fake_state["assignments"]["pro_acc"]), 0)
+        self.assertEqual(len(self.fake_state["unassigned"]), 1)
+        self.assertEqual(len(res["downloaded"]), 1)
+        self.assertEqual(Path(res["downloaded"][0]["local_path"]).read_text(encoding="utf-8"), "payload-123")
+
+    def test_exec_multi_broadcast_and_sharded(self) -> None:
+        multi = self.svc.exec_multi(code="print('hello multi')", stop_after=True)
+        self.assertTrue(multi["ok"])
+        self.assertEqual(multi["total"], 2)
+        self.assertEqual(multi["succeeded"], 2)
+        # stop_after=True tore down newly created sessions
+        self.assertEqual(len(self.fake_state["assignments"]["pro_acc"]), 0)
+        self.assertEqual(len(self.fake_state["assignments"]["free_acc"]), 0)
+
+        sharded = self.svc.exec_multi(
+            tasks=[
+                {"account": "pro_acc", "code": "print('task0')", "label": "shard-0"},
+                {"code": "RAISE_ERR", "label": "shard-1"},
+            ]
+        )
+        self.assertFalse(sharded["ok"])
+        self.assertEqual(sharded["succeeded"], 1)
+        self.assertEqual(sharded["failed"], 1)
+
+    def test_sync_and_list_runtimes_prunes_stale_and_shows_orphan(self) -> None:
+        # Create one managed runtime
+        created = self.svc.create_runtime(account="pro_acc", session_name="main")
+        # Remove it server-side and add an orphaned remote assignment
+        self.fake_state["assignments"]["pro_acc"].clear()
+        self.fake_state["assignments"]["pro_acc"]["m-s-orphan"] = {
+            "accelerator": Accelerator.T4,
+            "variant": AssignmentVariant.GPU,
+            "shape": Shape.STANDARD,
+            "token": "orphan-tok",
+            "url": "https://m-s-orphan.prod.colab.dev",
+        }
+        listed = self.svc.sync_and_list_runtimes(account="pro_acc")
+        self.assertEqual(listed["pruned"], 1)
+        self.assertEqual(listed["count"], 1)
+        self.assertFalse(listed["runtimes"][0]["managed"])
+        self.assertEqual(listed["runtimes"][0]["endpoint"], "m-s-orphan")
+
+    def test_file_ops_and_restart_kernel(self) -> None:
+        self.svc.create_runtime(account="pro_acc", session_name="work")
+        local_src = self.paths.data_dir / "dataset.csv"
+        local_src.write_text("a,b\n1,2\n", encoding="utf-8")
+
+        up = self.svc.upload_file(account="pro_acc", local_path=str(local_src), remote_path="dataset.csv", session_name="work")
+        self.assertTrue(up["ok"])
+
+        listed = self.svc.list_files(account="pro_acc", session_name="work")
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["entries"][0]["name"], "train.csv")
+
+        dl = self.svc.download_file(account="pro_acc", remote_path="dataset.csv", session_name="work")
+        self.assertTrue(dl["ok"])
+        self.assertEqual(Path(dl["local_path"]).read_text(encoding="utf-8"), "a,b\n1,2\n")
+
+        rst = self.svc.restart_kernel(account="pro_acc", session_name="work")
+        self.assertTrue(rst["restarted"])
+        self.assertIn("work", self.fake_state["restarted"])
+
+    def test_exec_file_injects_env_after_future_imports(self) -> None:
+        py_file = self.paths.data_dir / "future_script.py"
+        py_file.write_text(
+            '"""Module docstring."""\n\nfrom __future__ import annotations\nimport os\nprint(os.environ.get("ASR_MODE"))\n',
+            encoding="utf-8",
+        )
+        res = self.svc.exec_file(str(py_file), account="pro_acc", env={"ASR_MODE": "transcribe"})
+        self.assertTrue(res["ok"])
+        executed_code = self.fake_state["executed"][-1][1]
+        self.assertLess(
+            executed_code.index("from __future__ import annotations"),
+            executed_code.index("os.environ['ASR_MODE'] = 'transcribe'"),
+        )
+        compile(executed_code, "<future_test>", "exec")
+
+    def test_upload_file_creates_missing_remote_parent_dirs(self) -> None:
+        self.svc.create_runtime(account="pro_acc", session_name="dirtest")
+        created_dirs: list[str] = []
+        uploaded_paths: list[str] = []
+        existing_dirs: set[str] = set()
+
+        class StrictContentsClient:
+            def list_dir(self, path: str):
+                norm = path.strip("/")
+                if norm and norm not in existing_dirs:
+                    raise FileNotFoundError(f"Not found: {norm}")
+                return {"content": []}
+
+            def _request(self, method: str, path: str, params=None, json_data=None):
+                if method == "PUT" and isinstance(json_data, dict) and json_data.get("type") == "directory":
+                    created_dirs.append(path)
+                    existing_dirs.add(path.strip("/"))
+                return {}
+
+            def upload(self, local_path: str, remote_path: str):
+                parent = "/".join(remote_path.strip("/").split("/")[:-1])
+                if parent and parent not in existing_dirs:
+                    raise FileNotFoundError(f"Parent missing: {parent}")
+                uploaded_paths.append(remote_path)
+                return {"path": remote_path}
+
+        local_src = self.paths.data_dir / "clip.m4a"
+        local_src.write_bytes(b"FAKE_M4A")
+        orig_factory = self.svc._contents_factory
+        self.svc._contents_factory = lambda _s: StrictContentsClient()
+        try:
+            up = self.svc.upload_file(
+                account="pro_acc",
+                local_path=str(local_src),
+                remote_path="content/a2t_in/job1/clip.m4a",
+                session_name="dirtest",
+            )
+        finally:
+            self.svc._contents_factory = orig_factory
+
+        self.assertTrue(up["ok"])
+        self.assertEqual(created_dirs, ["content", "content/a2t_in", "content/a2t_in/job1"])
+        self.assertEqual(uploaded_paths, ["content/a2t_in/job1/clip.m4a"])
+
+    def test_cost_aware_routing_and_low_ccu_a100_guard(self) -> None:
+        # Default cost_aware routes T4 to free_acc first
+        res_t4 = self.svc.exec_code("print('free t4')", gpu="T4")
+        self.assertTrue(res_t4["ok"])
+        self.assertEqual(res_t4["account"], "free_acc")
+
+        # Drop pro_acc below threshold and verify warnings + auto A100 block
+        pro = self.repo.get_account("pro_acc")
+        assert pro is not None
+        pro.ccu_balance = 8.0
+        self.repo.upsert_account(pro, set_default_if_none=False)
+
+        listed = self.svc.list_accounts(refresh_usage=False)
+        self.assertEqual(len(listed["low_ccu_warnings"]), 1)
+        pro_entry = next(a for a in listed["accounts"] if a["account"] == "pro_acc")
+        self.assertTrue(pro_entry["low_ccu_warning"])
+
+        with self.assertRaises(Exception) as ctx:
+            self.svc.create_runtime(gpu="A100")
+        self.assertEqual(getattr(ctx.exception, "code", None), "LOW_CCU_PROTECTION")
+
+        # Explicit account override still works and returns warning + cost_guard
+        explicit_res = self.svc.create_runtime(account="pro_acc", gpu="A100", session_name="a100-explicit")
+        self.assertTrue(explicit_res["ok"])
+        self.assertIn("warnings", explicit_res)
+        self.assertTrue(explicit_res["cost_guard"]["teardown_recommended"])
+
+    def test_watchdog_reaps_only_idle_pro_and_never_touches_free(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        self.svc.create_runtime(account="pro_acc", session_name="pro-idle", gpu="L4")
+        self.svc.create_runtime(account="free_acc", session_name="free-running", gpu="T4")
+
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+        for acc_name, sess_name in (("pro_acc", "pro-idle"), ("free_acc", "free-running")):
+            rec = self.repo.get_session(acc_name, sess_name)
+            assert rec is not None
+            rec.last_used_at = old_iso
+            self.repo.upsert_session(rec)
+
+        # While pro_acc is marked busy executing, watchdog must skip it
+        with self.svc._mark_account_busy("pro_acc"):
+            reaped_busy = self.svc.reap_idle_pro_sessions()
+            self.assertEqual(reaped_busy, [])
+
+        # Once idle, watchdog reaps ONLY pro_acc and leaves free_acc intact
+        reaped = self.svc.reap_idle_pro_sessions()
+        self.assertEqual(len(reaped), 1)
+        self.assertEqual(reaped[0]["account"], "pro_acc")
+        self.assertIsNone(self.repo.get_session("pro_acc", "pro-idle"))
+        self.assertIsNotNone(self.repo.get_session("free_acc", "free-running"))
+        self.assertEqual(len(self.fake_state["assignments"]["free_acc"]), 1)
+
+        # Symmetric start/stop lifecycle leaves no hanging thread
+        self.svc.start_watchdog()
+        self.svc.stop_watchdog()
+
+    def test_create_runtime_fallback_gpus_downgrades_l4_to_t4_and_respects_412(self) -> None:
+        from colab_cli.client import Accelerator, ColabRequestError, TooManyAssignmentsError
+
+        orig_factory = self.svc._client_factory
+        seen_accs: list[str] = []
+
+        class FlakyL4Client:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                seen_accs.append(str(getattr(accelerator, "value", accelerator)))
+                if accelerator == Accelerator.L4:
+                    raise ColabRequestError("503 Service Unavailable for L4 pool")
+                return self._inner.assign(notebook_hash, variant=variant, accelerator=accelerator, shape=shape)
+
+        self.svc._client_factory = lambda acc: FlakyL4Client(orig_factory(acc))
+        try:
+            res = self.svc.create_runtime(
+                account="pro_acc",
+                session_name="video-task",
+                gpu="L4",
+                fallback_gpus=["T4"],
+            )
+        finally:
+            self.svc._client_factory = orig_factory
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["hardware"], "T4")
+        self.assertEqual(seen_accs, ["L4", "T4"])
+        self.assertEqual(res["hardware_fallback"]["requested_gpu"], "L4")
+        self.assertEqual(res["hardware_fallback"]["selected_gpu"], "T4")
+        self.assertEqual(len(res["hardware_fallback"]["attempts"]), 1)
+
+        # 412 TOO_MANY_ASSIGNMENTS must NOT be silently masked by GPU downgrade
+        class FullSlotClient:
+            def assign(self, *args, **kwargs):
+                raise TooManyAssignmentsError("412 TooManyAssignments")
+
+        self.svc._client_factory = lambda _acc: FullSlotClient()
+        try:
+            with self.assertRaises(Exception) as ctx:
+                self.svc.create_runtime(
+                    account="pro_acc",
+                    session_name="video-task-2",
+                    gpu="L4",
+                    fallback_gpus=["T4"],
+                )
+            self.assertEqual(getattr(ctx.exception, "code", None), "TOO_MANY_ASSIGNMENTS")
+        finally:
+            self.svc._client_factory = orig_factory
+
+
+if __name__ == "__main__":
+    unittest.main()

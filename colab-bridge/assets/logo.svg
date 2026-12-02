@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <!-- 10% margin safe area inside 128x128 -->
+  <defs>
+    <linearGradient id="colabAmber" x1="16" y1="30" x2="112" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F9AB00"/>
+      <stop offset="100%" stop-color="#E37400"/>
+    </linearGradient>
+    <linearGradient id="colabBlue" x1="20" y1="24" x2="108" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#1A73E8"/>
+    </linearGradient>
+  </defs>
+  <!-- Left & right Colab-inspired interlocking rings -->
+  <path d="M46 42a22 22 0 1 0 0 44" stroke="url(#colabAmber)" stroke-width="11" stroke-linecap="round"/>
+  <path d="M46 42a22 22 0 0 1 18 9.5" stroke="url(#colabAmber)" stroke-width="11" stroke-linecap="round" opacity="0.72"/>
+  <path d="M82 86a22 22 0 1 0 0-44" stroke="url(#colabAmber)" stroke-width="11" stroke-linecap="round"/>
+  <path d="M82 86a22 22 0 0 1-18-9.5" stroke="url(#colabAmber)" stroke-width="11" stroke-linecap="round" opacity="0.72"/>
+  <!-- Multi-account bridge nodes -->
+  <circle cx="64" cy="64" r="9.5" fill="url(#colabBlue)" stroke="#FFFFFF" stroke-width="3"/>
+  <circle cx="24" cy="64" r="6" fill="#34A853" stroke="#FFFFFF" stroke-width="2.5"/>
+  <circle cx="104" cy="64" r="6" fill="#34A853" stroke="#FFFFFF" stroke-width="2.5"/>
+</svg>

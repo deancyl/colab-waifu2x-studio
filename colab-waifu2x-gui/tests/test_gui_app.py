@@ -1,0 +1,417 @@
+"""Unit & integration tests for Colab Waifu2x Studio (colab-waifu2x-gui)."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from PIL import Image
+
+from bridge_adapter import ColabBridgeAdapter
+from job_manager import (
+    Waifu2xJobManager,
+    extract_bundle_safely,
+    sanitize_filename,
+    shard_items_across_accounts,
+)
+
+
+class _FakeAdapter:
+    """In-memory mock adapter for deterministic multi-account & L1/L2 resume verification."""
+
+    def __init__(self, engine_script: Path) -> None:
+        self.engine_script = engine_script
+        self.stopped: list[tuple[str, str]] = []
+        self.created: list[tuple[str, str]] = []
+        self.alive_sessions: set[tuple[str, str]] = set()
+        self.drive_files: dict[str, list[dict]] = {}
+        self.drive_payloads: dict[str, bytes] = {}
+
+    def drive_prepare_job_folder(self, *, account, job_id, quota_project=""):
+        fid = f"drv_{account}_{job_id}"
+        return {
+            "ok": True,
+            "available": True,
+            "folder_id": fid,
+            "folder_url": f"https://drive.google.com/drive/folders/{fid}",
+            "quota_project": "mock-proj",
+            "access_token": "tok_mock",
+        }
+
+    def drive_list_folder(self, *, account, folder_id, quota_project=""):
+        return {"ok": True, "quota_project": quota_project or "mock-proj", "files": list(self.drive_files.get(folder_id, []))}
+
+    def drive_download_file(self, *, account, file_id, local_path, quota_project=""):
+        Path(local_path).write_bytes(self.drive_payloads[file_id])
+        return {"ok": True, "local_path": local_path}
+
+    def list_runtimes(self, account=None, sync_remote=True):
+        rts = [
+            {"account": a, "session_name": s}
+            for a, s in self.alive_sessions
+            if account is None or a == account
+        ]
+        return {"runtimes": rts}
+
+    def create_runtime(self, *, account, session_name, gpu=None, high_mem=False):
+        self.created.append((account, session_name))
+        self.alive_sessions.add((account, session_name))
+        return {"ok": True}
+
+    def stop_runtime(self, *, account, session_name=None, stop_all_for_account=False):
+        self.stopped.append((account, str(session_name)))
+        self.alive_sessions.discard((account, str(session_name)))
+        return {"ok": True}
+
+    def upload_file(self, *, account, session_name, local_path, remote_path):
+        assert Path(local_path).is_file(), f"Missing local upload: {local_path}"
+        return {"ok": True}
+
+    def exec_file(self, *, account, session_name, local_path, env=None, gpu=None, timeout_sec=180.0):
+        return {"ok": True, "stdout": '{"ok": true, "pid": 1234}'}
+
+    def exec_code(self, *, account, session_name, code, gpu=None, timeout_sec=60.0):
+        return {
+            "ok": True,
+            "stdout": json.dumps(
+                {
+                    "state": "done",
+                    "stage": "completed",
+                    "completed_items": 1,
+                    "total_items": 1,
+                    "progress_pct": 100.0,
+                    "eta_sec": 0.0,
+                    "pid": 1234,
+                    "pid_alive": False,
+                }
+            ),
+        }
+
+    def download_file(self, *, account, session_name, remote_path, local_path):
+        img = Image.new("RGBA", (64, 64), (20, 120, 220, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        if remote_path.endswith(".zip"):
+            manifest = {
+                "ok": True,
+                "items": [
+                    {
+                        "input": f"/content/waifu2x_in/test/{account}_img.png",
+                        "input_name": "a.png" if account == "free_acc" else "b.png",
+                        "output_name": f"{account}_out_2x.png",
+                        "src_size": [32, 32],
+                        "dst_size": [64, 64],
+                        "elapsed_sec": 0.42,
+                    }
+                ],
+            }
+            with zipfile.ZipFile(local_path, "w") as zf:
+                zf.writestr(f"{account}_out_2x.png", buf.getvalue())
+                zf.writestr("manifest.json", json.dumps(manifest))
+        else:
+            Path(local_path).write_bytes(buf.getvalue())
+        return {"ok": True}
+
+
+class TestGuiCoreAndSecurity(unittest.TestCase):
+    def test_run_gui_vbs_is_pure_ascii_no_bom(self) -> None:
+        raw = (ROOT / "run-gui.vbs").read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "run-gui.vbs must not contain UTF-8 BOM")
+        self.assertTrue(all(b < 128 for b in raw), "run-gui.vbs must be pure ASCII")
+        self.assertIn(b"ShortPath", raw)
+
+    def test_sanitize_and_sharding(self) -> None:
+        self.assertEqual(sanitize_filename("CON.png"), "_CON.png")
+        items = [{"name": f"img_{i}.png"} for i in range(5)]
+        shards = shard_items_across_accounts(items, ["free1", "free2"])
+        self.assertEqual(len(shards["free1"]), 3)
+        self.assertEqual(len(shards["free2"]), 2)
+
+        single = shard_items_across_accounts([{"name": "only.png"}], ["free1", "free2", "free3"])
+        self.assertEqual(list(single.keys()), ["free1"])
+
+    def test_extract_bundle_blocks_zip_slip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "bad.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("../../evil.png", b"bad")
+            with self.assertRaises(ValueError):
+                extract_bundle_safely(zpath, Path(tmp) / "out")
+
+    def test_real_bridge_adapter_and_logged_in_accounts(self) -> None:
+        bridge_dir = ROOT.parent / "colab-bridge"
+        adapter = ColabBridgeAdapter(bridge_dir)
+        catalog, aliases = adapter.load_model_catalog()
+        self.assertGreaterEqual(len(catalog), 10)
+        self.assertIn("realesr-animevideov3", catalog)
+        self.assertEqual(aliases["waifu2x"], "realesr-animevideov3")
+
+        health = adapter.health_check()
+        if not health["bridge_python_exists"]:
+            self.skipTest("colab-bridge .venv not initialized yet in fresh clone; run setup.ps1 to test live IPC")
+        self.assertTrue(health["ok"], f"Bridge unhealthy: {health}")
+        acc_res = adapter.list_accounts(refresh_usage=False)
+        self.assertTrue(acc_res.get("ok"))
+
+    def test_bridge_worker_cli_matches_real_colab_service_signatures(self) -> None:
+        """Verify every keyword arg passed in bridge_worker_cli.py exists in real ColabService/AuthManager AST."""
+        import ast
+
+        worker_src = (SRC_DIR / "bridge_worker_cli.py").read_text(encoding="utf-8")
+        tree = ast.parse(worker_src)
+        calls: dict[str, set[str]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr in {
+                    "list_accounts", "sync_and_list_runtimes", "create_runtime", "stop_runtime",
+                    "upload_file", "download_file", "exec_code", "exec_file", "start_login", "finish_login",
+                }:
+                    calls.setdefault(attr, set()).update(kw.arg for kw in node.keywords if kw.arg)
+
+        bridge_src = ROOT.parent / "colab-bridge" / "src"
+        real_sigs: dict[str, set[str]] = {}
+        for py_name, cls_name in (("colab_service.py", "ColabService"), ("auth_manager.py", "AuthManager")):
+            mod_tree = ast.parse((bridge_src / py_name).read_text(encoding="utf-8-sig"))
+            for item in mod_tree.body:
+                if isinstance(item, ast.ClassDef) and item.name == cls_name:
+                    for fn in item.body:
+                        if isinstance(fn, ast.FunctionDef):
+                            args = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+                            real_sigs[fn.name] = args
+
+        for method, used_kwargs in calls.items():
+            allowed = real_sigs[method]
+            unexpected = used_kwargs - allowed
+            self.assertEqual(unexpected, set(), f"{method} passed unexpected kwargs: {unexpected}")
+
+    def test_multi_account_job_lifecycle_and_pro_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_engine = tmp_path / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+            adapter = _FakeAdapter(fake_engine)
+            mgr = Waifu2xJobManager(
+                adapter=adapter,  # type: ignore[arg-type]
+                jobs_dir=tmp_path / "jobs",
+                poll_interval_sec=0.05,
+            )
+            try:
+                img_buf = io.BytesIO()
+                Image.new("RGB", (32, 32), (100, 150, 200)).save(img_buf, format="PNG")
+                png_bytes = img_buf.getvalue()
+
+                job = mgr.create_and_start_job(
+                    uploaded_files=[("a.png", png_bytes), ("b.png", png_bytes)],
+                    accounts=["free_acc", "pro_acc"],
+                    account_tiers={"free_acc": "free", "pro_acc": "pro"},
+                    options={"model": "realesr-animevideov3", "device": "cpu", "keep_free_warm": True},
+                )
+                job_id = job["job_id"]
+                deadline = time.monotonic() + 10.0
+                final_job = None
+                while time.monotonic() < deadline:
+                    cur = mgr.get_job(job_id)
+                    if cur and cur["state"] in {"done", "error", "partial"}:
+                        final_job = cur
+                        break
+                    time.sleep(0.1)
+
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["state"], "done", f"Job failed: {final_job}")
+                self.assertEqual(len(final_job["outputs"]), 2)
+                self.assertTrue(final_job["bundle_name"])
+                # Pro account MUST be torn down; Free account stays warm when keep_free_warm=True
+                stopped_accounts = {acc for acc, _ in adapter.stopped}
+                self.assertIn("pro_acc", stopped_accounts)
+                self.assertNotIn("free_acc", stopped_accounts)
+            finally:
+                mgr.shutdown()
+
+    def test_l2_drive_recovery_and_remaining_relay_resume(self) -> None:
+        """Simulate app exit + Colab container recycled: recover 1st image from Drive and relay 2nd image."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_engine = tmp_path / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+            adapter = _FakeAdapter(fake_engine)
+
+            # Seed an interrupted job on disk whose Colab container died (alive_sessions is empty),
+            # but image a.png was already backed up to Google Drive before container recycling!
+            job_id = "20261201_resume_test"
+            job_dir = tmp_path / "jobs" / job_id
+            in_dir = job_dir / "input"
+            out_dir = job_dir / "output"
+            in_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            img_buf = io.BytesIO()
+            Image.new("RGB", (32, 32), (80, 90, 100)).save(img_buf, format="PNG")
+            (in_dir / "a.png").write_bytes(img_buf.getvalue())
+            (in_dir / "b.png").write_bytes(img_buf.getvalue())
+
+            up_buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (10, 200, 100)).save(up_buf, format="PNG")
+            adapter.drive_files["drv_folder_1"] = [
+                {"id": "file_a", "name": "a_realesr_2x.png", "size": str(len(up_buf.getvalue()))},
+            ]
+            adapter.drive_payloads["file_a"] = up_buf.getvalue()
+
+            job_json = {
+                "job_id": job_id,
+                "created_at": "2026-12-01 20:00:00",
+                "state": "running",  # simulates abrupt crash/exit
+                "progress_pct": 0.0,
+                "total_items": 2,
+                "completed_items": 0,
+                "accounts": ["pro_acc"],
+                "account_tiers": {"pro_acc": "free"},
+                "options": {"model": "realesr-animevideov3", "device": "cpu", "drive_backup": True, "keep_free_warm": True},
+                "inputs": [
+                    {"name": "a.png", "local_path": str(in_dir / "a.png"), "src_size": [32, 32], "src_url": "/in/a.png", "status": "pending"},
+                    {"name": "b.png", "local_path": str(in_dir / "b.png"), "src_size": [32, 32], "src_url": "/in/b.png", "status": "pending"},
+                ],
+                "outputs": [],
+                "shards": {
+                    "pro_acc": {
+                        "account": "pro_acc",
+                        "tier": "free",
+                        "session_name": "waifu2x-cpu-task",
+                        "remote_out_base": "content/waifu2x_out/old_dead",
+                        "drive_folder_id": "drv_folder_1",
+                        "drive_quota_project": "mock-proj",
+                        "assigned_inputs": ["a.png", "b.png"],
+                        "state": "running",
+                    }
+                },
+                "output_dir": str(out_dir),
+                "logs": [],
+            }
+            (job_dir / "job.json").write_text(json.dumps(job_json), encoding="utf-8")
+
+            # Restarting Waifu2xJobManager must auto-transition 'running' -> 'resumable'
+            mgr = Waifu2xJobManager(adapter=adapter, jobs_dir=tmp_path / "jobs", poll_interval_sec=0.05)  # type: ignore[arg-type]
+            try:
+                loaded = mgr.get_job(job_id)
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded["state"], "resumable")
+
+                # Trigger L1+L2 resume: recovers a.png from Drive, then relays ONLY b.png to Colab!
+                mgr.resume_job(job_id, accounts=["pro_acc"], account_tiers={"pro_acc": "free"})
+                deadline = time.monotonic() + 10.0
+                final_job = None
+                while time.monotonic() < deadline:
+                    cur = mgr.get_job(job_id)
+                    if cur and cur["state"] in {"done", "error", "partial"}:
+                        final_job = cur
+                        break
+                    time.sleep(0.1)
+
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["state"], "done", f"Resume failed: {final_job}")
+                self.assertEqual(final_job["completed_items"], 2)
+                recovered_sources = {o["input_name"]: o["recovered_from"] for o in final_job["outputs"]}
+                self.assertEqual(recovered_sources.get("a.png"), "google_drive")
+                self.assertIn("b.png", recovered_sources)
+                self.assertTrue((out_dir / "a_realesr_2x.png").is_file())
+            finally:
+                mgr.shutdown()
+
+    def test_auto_t4_503_graceful_fallback_to_cpu(self) -> None:
+        """When Free T4 hits HTTP 503 Service Unavailable, auto_t4 must seamlessly fall back to CPU."""
+        from bridge_adapter import BridgeAdapterError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_engine = tmp_path / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+
+            class _T4FailAdapter(_FakeAdapter):
+                def create_runtime(self, *, account, session_name, gpu=None, high_mem=False):
+                    if gpu == "T4":
+                        raise BridgeAdapterError("POST /tun/m/assign: Service Unavailable (503)", code="HTTP_503")
+                    return super().create_runtime(account=account, session_name=session_name, gpu=gpu, high_mem=high_mem)
+
+            adapter = _T4FailAdapter(fake_engine)
+            mgr = Waifu2xJobManager(adapter=adapter, jobs_dir=tmp_path / "jobs", poll_interval_sec=0.05)  # type: ignore[arg-type]
+            try:
+                img_buf = io.BytesIO()
+                Image.new("RGB", (32, 32), (50, 100, 150)).save(img_buf, format="PNG")
+                job = mgr.create_and_start_job(
+                    uploaded_files=[("a.png", img_buf.getvalue())],
+                    accounts=["free_acc"],
+                    account_tiers={"free_acc": "free"},
+                    options={"model": "realesr-animevideov3", "device": "auto_t4", "drive_backup": False, "keep_free_warm": True},
+                )
+                deadline = time.monotonic() + 10.0
+                final_job = None
+                while time.monotonic() < deadline:
+                    cur = mgr.get_job(job["job_id"])
+                    if cur and cur["state"] in {"done", "error", "partial"}:
+                        final_job = cur
+                        break
+                    time.sleep(0.1)
+
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["state"], "done", f"Fallback failed: {final_job}")
+                shard = final_job["shards"]["free_acc"]
+                self.assertEqual(shard["actual_hardware"], "CPU (T4降级)")
+                self.assertEqual(shard["session_name"], "waifu2x-cpu-task")
+            finally:
+                mgr.shutdown()
+
+    def test_seedvr2_free_t4_503_blocks_unsafe_12gb_cpu_fallback(self) -> None:
+        """SeedVR2 3B on Free account must fail clearly instead of OOMing on 12.7GB Free CPU."""
+        from bridge_adapter import BridgeAdapterError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_engine = tmp_path / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+
+            class _T4FailAdapter(_FakeAdapter):
+                def create_runtime(self, *, account, session_name, gpu=None, high_mem=False):
+                    if gpu == "T4":
+                        raise BridgeAdapterError("Service Unavailable (503)", code="HTTP_503")
+                    return super().create_runtime(account=account, session_name=session_name, gpu=gpu, high_mem=high_mem)
+
+            adapter = _T4FailAdapter(fake_engine)
+            mgr = Waifu2xJobManager(adapter=adapter, jobs_dir=tmp_path / "jobs", poll_interval_sec=0.05)  # type: ignore[arg-type]
+            try:
+                img_buf = io.BytesIO()
+                Image.new("RGB", (32, 32), (50, 100, 150)).save(img_buf, format="PNG")
+                job = mgr.create_and_start_job(
+                    uploaded_files=[("a.png", img_buf.getvalue())],
+                    accounts=["free_acc"],
+                    account_tiers={"free_acc": "free"},
+                    options={"model": "seedvr2_3b_q4", "device": "auto_t4", "drive_backup": False},
+                )
+                deadline = time.monotonic() + 10.0
+                final_job = None
+                while time.monotonic() < deadline:
+                    cur = mgr.get_job(job["job_id"])
+                    if cur and cur["state"] in {"done", "error", "partial", "resumable"}:
+                        final_job = cur
+                        break
+                    time.sleep(0.1)
+
+                self.assertIsNotNone(final_job)
+                self.assertIn("SeedVR2 3B", str(final_job.get("error") or ""))
+                self.assertEqual(adapter.created, [])
+            finally:
+                mgr.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

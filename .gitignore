@@ -1,0 +1,26 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Runtime state, OAuth tokens, jobs, and logs (NEVER commit)
+colab-bridge/data/
+colab-bridge/logs/
+colab-bridge/config/config.json
+colab-waifu2x-gui/data/
+colab-waifu2x-gui/logs/
+colab-waifu2x-gui/config/config.json
+colab-waifu2x-gui/*.lnk
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.corrupted
+dist/
+release/

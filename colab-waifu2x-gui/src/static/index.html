@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Colab Waifu2x Studio — 纯 CPU 云端图片超分客户端</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">W2X</div>
+      <div>
+        <h1>Colab Waifu2x Studio</h1>
+        <p class="subtitle">本地零 PyTorch 负担 · 调用已登录 Colab 账号 · 单图 / 多图并行超分</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="healthPill" class="pill pill-muted">连接检查中...</span>
+      <button id="btnRefreshAccounts" class="btn btn-secondary" type="button">刷新账号</button>
+      <button id="btnBindAccount" class="btn btn-secondary" type="button">+ 绑定新账号</button>
+      <button id="btnOpenOutputs" class="btn btn-secondary" type="button">打开输出目录</button>
+      <button id="btnShutdown" class="btn btn-ghost" type="button" title="优雅停止后台服务">退出服务</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Accounts & Model Config -->
+    <aside class="sidebar">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>1. 选择已登录 Colab 账号</h2>
+          <div class="inline-actions">
+            <button id="btnSelectFree" class="btn-link" type="button">仅选 Free</button>
+            <button id="btnSelectAll" class="btn-link" type="button">全选</button>
+          </div>
+        </div>
+        <p class="hint">勾选 2 个以上账号处理多张图片时，将自动分片并行加速；Free 账号纯 CPU 零 CCU 消耗。</p>
+        <div id="accountsList" class="accounts-list">
+          <div class="empty-tip">正在读取已登录的 Colab 账号...</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>2. 超分模型与参数</h2>
+        </div>
+
+        <label class="field">
+          <span>预设模型（内置 21 款 · 按架构自动优化 CPU/T4）</span>
+          <select id="selModel"></select>
+        </label>
+        <div id="modelDesc" class="model-desc"></div>
+        <div id="modelStrategy" class="model-strategy"></div>
+
+        <label class="field">
+          <span>自定义模型 URL（可选，优先于预设）</span>
+          <input id="inpModelUrl" type="url" placeholder="https://huggingface.co/... 或 OpenModelDB 直链">
+        </label>
+
+        <label class="field">
+          <span>或上传本地权重（.pth / .safetensors，可选）</span>
+          <input id="inpWeightFile" type="file" accept=".pth,.pt,.safetensors,.ckpt">
+        </label>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>云端硬件（免费号均可试 T4）</span>
+            <select id="selDevice">
+              <option value="auto_t4" selected>⚡ 智能优先 T4 GPU（503 自动降级 CPU）</option>
+              <option value="t4">🎮 仅用 GPU T4（FP16 批处理加速）</option>
+              <option value="cpu">🧊 仅用纯 CPU（零 GPU 排队）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>目标倍率</span>
+            <select id="selScale">
+              <option value="" selected>按模型原生</option>
+              <option value="2">2x</option>
+              <option value="3">3x</option>
+              <option value="4">4x</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid-3">
+          <label class="field">
+            <span>Tile 分块</span>
+            <select id="selTile">
+              <option value="auto" selected>自动 (CPU 384 / T4 512×4)</option>
+              <option value="128">128 (省内存)</option>
+              <option value="256">256</option>
+              <option value="384">384 (CPU)</option>
+              <option value="512">512 (T4)</option>
+              <option value="640">640</option>
+              <option value="0">不分块</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>重叠 Pad</span>
+            <select id="selPad">
+              <option value="auto" selected>自动 (CPU 8 / T4 16)</option>
+              <option value="8">8 px</option>
+              <option value="16">16 px</option>
+              <option value="32">32 px</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>输出格式</span>
+            <select id="selFormat">
+              <option value="png" selected>PNG 无损</option>
+              <option value="webp">WEBP 高画质</option>
+              <option value="jpg">JPG (95)</option>
+              <option value="keep">保持原格式</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>最大边防爆限制</span>
+            <select id="selMaxEdge">
+              <option value="8192" selected>8192 px (推荐)</option>
+              <option value="4096">4096 px</option>
+              <option value="0">不限制</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>透明通道处理</span>
+            <select id="selAlpha">
+              <option value="lanczos" selected>Lanczos (干净快速)</option>
+              <option value="model">同模型超分</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>人像精修后处理（零 basicsr）</span>
+            <select id="selFaceRestore">
+              <option value="none" selected>关闭（默认）</option>
+              <option value="gfpgan">GFPGAN v1.4（自然快速）</option>
+              <option value="codeformer">CodeFormer（可控保真）</option>
+            </select>
+          </label>
+          <label class="field" id="faceFidelityWrap" hidden>
+            <span>人像保真度 (<b id="faceFidelityVal">0.70</b> · 越小越锐利重绘)</span>
+            <input id="inpFaceFidelity" type="range" min="0" max="1" step="0.05" value="0.7">
+          </label>
+        </div>
+
+        <label class="field">
+          <span>⚡ 多账号单图拆块加速 / T4 竞速（方案 C）</span>
+          <select id="selTileSharding">
+            <option value="auto" selected>智能自动（图少于账号时：多号抢 T4 → 全 503 联合 CPU 动态拆块）</option>
+            <option value="on">强制开启（始终多账号动态 Tile 拆块 + 单图断点续传）</option>
+            <option value="off">关闭（仅按整图张数静态分片）</option>
+          </select>
+        </label>
+
+        <div class="checks">
+          <label class="check-row" for="chkDenoise">
+            <input id="chkDenoise" type="checkbox">
+            <span>前置 SCUNet 1x 降噪（适合老图/高噪点，增加一轮耗时）</span>
+          </label>
+          <label class="check-row" for="chkKeepWarm">
+            <input id="chkKeepWarm" type="checkbox" checked>
+            <span>完成后保留 Free 热实例加速下一批（Pro 账号始终立即销毁止费）</span>
+          </label>
+          <label class="check-row" for="chkDriveBackup">
+            <input id="chkDriveBackup" type="checkbox" checked>
+            <span>☁️ 开启 Google Drive 云端防丢备份（免重登，断网关机/容器回收也能找回成品并续传）</span>
+          </label>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Right Area: Dropzone, Progress, Before/After Compare, History -->
+    <section class="content">
+      <!-- Auto-detected resumable job banner -->
+      <div id="resumeBanner" class="resume-banner" hidden>
+        <div id="resumeBannerText">检测到未完成的超分任务，可立即接管云端进度或从断点续传。</div>
+        <button id="btnResumeBanner" class="btn btn-primary btn-sm" type="button">🔄 立即恢复 / 续传</button>
+      </div>
+
+      <!-- Upload & Queue Panel -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2>3. 选择本地图片（支持单张或多张）</h2>
+          <div class="inline-actions">
+            <span id="queueStats" class="muted">未选择图片</span>
+            <button id="btnAddFiles" class="btn btn-secondary btn-sm" type="button">选择本地图片</button>
+            <button id="btnClearFiles" class="btn btn-ghost btn-sm" type="button">清空</button>
+          </div>
+        </div>
+
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="拖拽或点击选择本地图片">
+          <input id="fileInput" type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" multiple hidden>
+          <div class="dropzone-inner">
+            <div class="drop-icon">🖼️</div>
+            <div class="drop-title">将单张或多张本地图片拖到这里，或点击选择文件</div>
+            <div class="drop-sub">支持 PNG（保留透明通道）、JPG、WEBP、BMP、TIFF</div>
+          </div>
+        </div>
+
+        <div id="thumbGrid" class="thumb-grid"></div>
+
+        <div class="run-bar">
+          <div class="run-summary" id="runSummary">请选择图片并勾选至少 1 个 Colab 账号</div>
+          <div class="run-buttons">
+            <button id="btnCancelJob" class="btn btn-danger" type="button" hidden>取消任务</button>
+            <button id="btnStartJob" class="btn btn-primary" type="button">🚀 开始云端超分</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active Job Progress & Logs -->
+      <div id="progressPanel" class="panel" hidden>
+        <div class="panel-head">
+          <h2 id="progressTitle">任务进度</h2>
+          <div class="inline-actions">
+            <span id="jobStateBadge" class="pill pill-info">运行中</span>
+            <button id="btnResumeJob" class="btn btn-primary btn-sm" type="button" hidden>🔄 恢复 / 断点续传</button>
+            <button id="btnDownloadZip" class="btn btn-primary btn-sm" type="button" hidden>⬇️ 下载打包 ZIP</button>
+            <button id="btnRevealJobDir" class="btn btn-secondary btn-sm" type="button" hidden>📂 打开结果文件夹</button>
+          </div>
+        </div>
+
+        <div class="overall-progress">
+          <progress id="overallProgress" max="100" value="0"></progress>
+          <span id="overallPct">0%</span>
+        </div>
+
+        <div id="shardsGrid" class="shards-grid"></div>
+
+        <details class="log-box">
+          <summary>查看实时运行日志</summary>
+          <pre id="jobLogs"></pre>
+        </details>
+      </div>
+
+      <!-- Interactive Before / After Compare Viewer -->
+      <div id="comparePanel" class="panel compare-panel" hidden>
+        <div class="panel-head compare-head">
+          <h2>🔍 超分前后实时对比</h2>
+          <div class="inline-actions compare-toolbar">
+            <div class="compare-seg" role="group" aria-label="对比模式">
+              <button class="btn btn-secondary btn-sm mode-btn active" data-mode="split" type="button">卷帘</button>
+              <button class="btn btn-secondary btn-sm mode-btn" data-mode="side" type="button">并排联动</button>
+              <button class="btn btn-secondary btn-sm mode-btn" data-mode="hold" type="button">全图切换</button>
+            </div>
+            <div class="compare-seg" role="group" aria-label="缩放控制">
+              <button id="btnZoomOut" class="btn btn-secondary btn-sm" type="button" title="缩小">−</button>
+              <button class="btn btn-secondary btn-sm zoom-btn active" data-zoom="fit" type="button">适应</button>
+              <button class="btn btn-secondary btn-sm zoom-btn" data-zoom="1" type="button">100%</button>
+              <button class="btn btn-secondary btn-sm zoom-btn" data-zoom="2" type="button">200%</button>
+              <button class="btn btn-secondary btn-sm zoom-btn" data-zoom="4" type="button">400%</button>
+              <button id="btnZoomIn" class="btn btn-secondary btn-sm" type="button" title="放大">+</button>
+            </div>
+            <span id="compareZoomBadge" class="pill pill-muted">适应</span>
+            <button id="btnCompareFullscreen" class="btn btn-secondary btn-sm" type="button">⛶ 全屏</button>
+            <button id="btnRevealSelected" class="btn btn-secondary btn-sm" type="button">定位文件</button>
+            <a id="btnSaveSelected" class="btn btn-primary btn-sm" download>保存当前图</a>
+          </div>
+        </div>
+
+        <div id="compareMeta" class="compare-meta"></div>
+
+        <div id="compareViewport" class="compare-viewport" data-mode="split" tabindex="0" aria-label="超分前后对比画布，支持滚轮缩放与拖拽平移">
+          <div id="compareOverlay" class="compare-overlay">
+            <div id="compareAfterLayer" class="compare-layer">
+              <img id="imgAfter" class="compare-img" alt="超分后图像" draggable="false">
+            </div>
+            <div id="compareBeforeLayer" class="compare-layer compare-before-layer">
+              <img id="imgBefore" class="compare-img" alt="原图" draggable="false">
+            </div>
+            <div id="compareDivider" class="compare-divider">
+              <button
+                id="compareDividerHandle"
+                class="compare-divider-handle"
+                type="button"
+                aria-label="对比分割线手柄，按左右方向键可微调位置"
+              >◀ ▶</button>
+            </div>
+            <span id="tagBefore" class="tag tag-left">原图 BEFORE</span>
+            <span id="tagAfter" class="tag tag-right">超分 AFTER</span>
+            <span id="tagHoldState" class="tag tag-center" hidden>原图 BEFORE（松手切回超分）</span>
+          </div>
+
+          <div id="compareSide" class="compare-side" hidden>
+            <div id="paneBefore" class="compare-pane">
+              <img id="imgBeforeSide" class="compare-img" alt="原图" draggable="false">
+              <span class="tag tag-left">原图 BEFORE</span>
+            </div>
+            <div id="paneAfter" class="compare-pane">
+              <img id="imgAfterSide" class="compare-img" alt="超分后图像" draggable="false">
+              <span class="tag tag-right">超分 AFTER</span>
+            </div>
+          </div>
+
+          <div id="compareLive" class="visually-hidden" aria-live="polite"></div>
+        </div>
+
+        <div class="compare-footer">
+          <span class="muted" style="margin:0;">滚轮以指针为中心缩放 · 拖拽图片自由平移 · 拖中间手柄滑动对比 · 双击切换 100% · 按住空格秒看原图</span>
+          <button id="btnHoldPeek" class="btn btn-secondary btn-sm" type="button">👁 按住看原图</button>
+        </div>
+
+        <div id="resultStrip" class="result-strip"></div>
+      </div>
+
+      <!-- Job History -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2>🕘 历史超分记录</h2>
+          <button id="btnRefreshJobs" class="btn-link" type="button">刷新列表</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <div class="empty-tip">暂无历史超分任务</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Dialog for Binding a New Google Colab Account -->
+  <dialog id="loginDialog" class="modal-dialog">
+    <form method="dialog" class="modal-card" id="loginForm">
+      <div class="modal-head">
+        <h3>绑定新的 Google Colab 账号</h3>
+        <button id="btnCloseLogin" class="btn-link" type="button">关闭</button>
+      </div>
+      <p class="hint">点击「获取授权链接」会在浏览器打开 Google 登录页；授权后将显示的 Authorization Code 粘贴回来即可。</p>
+      <div class="grid-2">
+        <label class="field">
+          <span>账号别名（可选）</span>
+          <input id="inpLoginHint" type="text" placeholder="例如 free2 或邮箱前缀">
+        </label>
+        <label class="field">
+          <span>备注标签（可选）</span>
+          <input id="inpLoginLabel" type="text" placeholder="例如 备用免费号">
+        </label>
+      </div>
+      <div class="inline-actions" style="margin: 8px 0;">
+        <button id="btnStartOAuth" class="btn btn-primary btn-sm" type="button">1. 获取授权链接</button>
+        <span id="loginStatus" class="muted"></span>
+      </div>
+      <label class="field" id="oauthUrlWrap" hidden>
+        <span>授权链接（若浏览器未自动打开可手动复制）</span>
+        <input id="inpOAuthUrl" type="text" readonly>
+      </label>
+      <label class="field" id="oauthCodeWrap" hidden>
+        <span>2. 粘贴 Google 返回的授权码 (Authorization Code)</span>
+        <input id="inpOAuthCode" type="text" placeholder="4/0A...">
+      </label>
+      <div class="modal-foot">
+        <button id="btnFinishOAuth" class="btn btn-primary" type="button" hidden>完成绑定</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Interactive Crop-Before-Upscale Dialog (saves 90%+ CPU/GPU compute on large photos) -->
+  <dialog id="cropDialog" class="modal-dialog crop-dialog">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>✂️ 先裁剪主体，再超分（纯 CPU / 生成式提速 90% 秘诀）</h3>
+        <button id="btnCloseCrop" class="btn-link" type="button">关闭</button>
+      </div>
+      <div class="inline-actions" style="margin-bottom: 8px;">
+        <button class="btn btn-secondary btn-sm crop-preset" data-preset="640" type="button">中心 640×640</button>
+        <button class="btn btn-secondary btn-sm crop-preset" data-preset="1024" type="button">中心 1024×1024</button>
+        <button class="btn btn-secondary btn-sm crop-preset" data-preset="square" type="button">中心 1:1</button>
+        <button class="btn btn-secondary btn-sm crop-preset" data-preset="full" type="button">重置全图</button>
+        <span id="cropStats" class="muted" style="margin:0;"></span>
+      </div>
+      <div class="crop-canvas-wrap">
+        <canvas id="cropCanvas"></canvas>
+      </div>
+      <div class="modal-foot" style="gap: 8px;">
+        <button id="btnCropAddNew" class="btn btn-secondary" type="button">保留原图并新增裁剪项</button>
+        <button id="btnCropApply" class="btn btn-primary" type="button">应用裁剪（替换当前图）</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

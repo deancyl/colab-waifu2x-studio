@@ -1,0 +1,9 @@
+{
+  "port": 18765,
+  "colab_bridge_dir": "../colab-bridge",
+  "default_session_name": "waifu2x-cpu-task",
+  "keep_free_runtime_warm": true,
+  "pro_max_runtime_sec": 1800,
+  "poll_interval_sec": 3.5,
+  "max_upload_mb": 200
+}
