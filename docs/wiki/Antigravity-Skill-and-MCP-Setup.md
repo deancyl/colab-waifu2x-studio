@@ -25,7 +25,7 @@ cd colab-bridge
 ## 二、可用 Slash Command 与对话示例
 
 安装完成后新开 Antigravity 会话即可使用：
-- **`/colab`**：绑定多个 Google 账号、查看 CCU 配额、启动/停止任意 CPU / T4 / L4 / A100 运行时。
+- **`/colab`**：绑定多个 Google 账号、查看 CCU 配额与各卡型资格（`ccu-info` 预检）、多轮抖动抢卡（`snipe_rounds`）、超时/503 自动领养远端运行中实例（`Adopt-First`），以及启动/停止 CPU / T4 / L4 / A100 运行时（Pro 账号 GPU 默认优先 `L4`，`G4`/`A100`/`H100` 受低 CCU 保护）。
 - **`/colab-waifu2x`**：自动根据图片类型和硬件条件完成选型、上传、`start` 后台启动、轻量 `status.json` 轮询、`completed_items_meta` 逐张流式下载及 L2 Google Drive 备份。
 
 ---

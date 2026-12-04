@@ -490,6 +490,118 @@ class ColabServiceTests(unittest.TestCase):
         finally:
             self.svc._client_factory = orig_factory
 
+    def test_30d8b257_sniping_preflight_adopt_403_and_pro_l4_default(self) -> None:
+        from colab_cli.client import Accelerator, ColabRequestError
+
+        class CcuInfoResp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._payload = payload
+
+            def model_dump(self) -> dict[str, Any]:
+                return dict(self._payload)
+
+        # 1. Read-only ccu-info preflight skips ineligible account without calling assign()
+        assign_calls: list[str] = []
+        self.repo.upsert_account(AccountRecord(account="a_free_inelig", email="fi@example.com", tier="free", ccu_balance=0.0))
+        self.token_store.save("a_free_inelig", {"refresh_token": "r3"})
+        self.fake_state["usage"]["a_free_inelig"] = {"balance": 0.0, "rate": 0.0, "count": 0}
+        self.fake_state["assignments"]["a_free_inelig"] = {}
+
+        orig_factory = self.svc._client_factory
+
+        class PreflightClient(FakeColabClient):
+            colab_domain = "https://colab.research.google.com"
+
+            def _issue_request(self, url: str, schema=None, **kwargs):
+                if "ccu-info" in url:
+                    if self.account == "a_free_inelig":
+                        return CcuInfoResp(
+                            {"eligibleGpus": [], "ineligibleGpus": ["T4"], "assignmentsCount": 0, "currentBalance": 0.0}
+                        )
+                    return CcuInfoResp(
+                        {"eligibleGpus": ["T4"], "ineligibleGpus": [], "assignmentsCount": 0, "currentBalance": 0.0}
+                    )
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                assign_calls.append(self.account)
+                return super().assign(notebook_hash, variant=variant, accelerator=accelerator, shape=shape)
+
+        self.svc._client_factory = lambda acc: PreflightClient(acc, self.fake_state)
+        try:
+            res = self.svc.create_runtime(gpu="T4", session_name="snipe-preflight")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["account"], "free_acc")
+            self.assertNotIn("a_free_inelig", assign_calls)
+            self.assertIn("free_acc", assign_calls)
+        finally:
+            self.svc._client_factory = orig_factory
+
+        # 2. Timeout / 503 after backend allocation adopts remote runtime seamlessly (no self-412)
+        class GhostAssignClient(FakeColabClient):
+            def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                super().assign(notebook_hash, variant=variant, accelerator=accelerator, shape=shape)
+                raise TimeoutError("timed out after backend already created runtime")
+
+        self.fake_state["assignments"]["pro_acc"] = {}
+        self.svc._client_factory = lambda acc: GhostAssignClient(acc, self.fake_state)
+        try:
+            adopted = self.svc.create_runtime(account="pro_acc", gpu="L4", session_name="pro-adopt")
+            self.assertTrue(adopted["ok"])
+            self.assertEqual(adopted["account"], "pro_acc")
+            self.assertEqual(adopted["hardware"], "L4")
+            self.assertTrue(adopted.get("adopted"))
+        finally:
+            self.svc._client_factory = orig_factory
+
+        # 3. HTTP 403 maps to transient forbidden cooldown (not NEED_AUTH) and falls back cleanly
+        from types import SimpleNamespace
+
+        class Transient403Client(FakeColabClient):
+            def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                if self.account == "pro_acc":
+                    raise ColabRequestError("HTTP 403 Forbidden", None, SimpleNamespace(status_code=403))
+                return super().assign(notebook_hash, variant=variant, accelerator=accelerator, shape=shape)
+
+        self.svc.config.routing_policy = "pro_first"
+        self.svc._client_factory = lambda acc: Transient403Client(acc, self.fake_state)
+        try:
+            res403 = self.svc.create_runtime(gpu="T4", session_name="recover-403")
+            self.assertTrue(res403["ok"])
+            self.assertEqual(res403["account"], "free_acc")
+            self.assertEqual(res403["failover_history"][0]["reason"], "forbidden_transient")
+        finally:
+            self.svc._client_factory = orig_factory
+
+        # 4. Multi-round sniping backs off on 503 and Pro explicit account defaults to L4 when gpu is omitted
+        pro_rec = self.svc.repo.get_account("pro_acc")
+        assert pro_rec is not None
+        pro_rec.cooldowns.clear()
+        self.svc.repo.upsert_account(pro_rec, set_default_if_none=False)
+        self.fake_state["assignments"]["pro_acc"] = {}
+        attempt_counter = {"n": 0}
+
+        class FlakyThenSuccessClient(FakeColabClient):
+            def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                attempt_counter["n"] += 1
+                if attempt_counter["n"] == 1:
+                    raise ColabRequestError("503 Service Unavailable", None, SimpleNamespace(status_code=503))
+                return super().assign(notebook_hash, variant=variant, accelerator=accelerator, shape=shape)
+
+        self.svc._client_factory = lambda acc: FlakyThenSuccessClient(acc, self.fake_state)
+        try:
+            sniped = self.svc.snipe_runtime(
+                account="pro_acc",
+                session_name="pro-l4-snipe",
+                max_rounds=2,
+                retry_schedule_sec=(0.01,),
+            )
+            self.assertTrue(sniped["ok"])
+            self.assertEqual(sniped["hardware"], "L4")
+            self.assertGreaterEqual(sniped.get("snipe_rounds_used", 0), 2)
+        finally:
+            self.svc._client_factory = orig_factory
+
 
 if __name__ == "__main__":
     unittest.main()

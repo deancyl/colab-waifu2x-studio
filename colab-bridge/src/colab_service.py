@@ -7,13 +7,14 @@ import concurrent.futures
 import contextlib
 import logging
 import os
+import random
 import re
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import html2text
 import nbformat
@@ -524,17 +525,20 @@ class ColabService:
                 acc.tier = "pro" if balance > 0 else "free"
                 acc.last_usage_checked_at = utc_now_iso()
                 self.repo.upsert_account(acc, set_default_if_none=False)
-                results.append(
-                    {
-                        "ok": True,
-                        "account": acc.account,
-                        "email": acc.email,
-                        "tier": acc.effective_tier,
-                        "ccu_balance": balance,
-                        "consumption_rate_hourly": rate,
-                        "assignments_count": count,
-                    }
-                )
+                entry: Dict[str, Any] = {
+                    "ok": True,
+                    "account": acc.account,
+                    "email": acc.email,
+                    "tier": acc.effective_tier,
+                    "ccu_balance": balance,
+                    "consumption_rate_hourly": rate,
+                    "assignments_count": count,
+                }
+                elig_probe = self.probe_account_eligibility(acc.account)
+                if elig_probe.get("ok"):
+                    entry["eligible_gpus"] = elig_probe.get("eligible_gpus", [])
+                    entry["ineligible_gpus"] = elig_probe.get("ineligible_gpus", [])
+                results.append(entry)
             except Exception as exc:
                 results.append(
                     {
@@ -548,6 +552,203 @@ class ColabService:
         if account:
             return results[0]
         return {"ok": True, "count": len(results), "accounts": results}
+
+    def probe_account_eligibility(
+        self,
+        account: str,
+        *,
+        gpu: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Zero-side-effect read-only preflight via GET /tun/m/ccu-info before /assign."""
+        account = validate_account_name(account)
+        gpu_want = (gpu or "").strip().upper()
+        try:
+            client = self._client_factory(account)
+        except Exception as exc:
+            return {"ok": False, "supported": False, "account": account, "error": str(exc)}
+
+        issue_fn = getattr(client, "_issue_request", None)
+        domain = getattr(client, "colab_domain", None)
+        if not callable(issue_fn) or not domain:
+            return {"ok": False, "supported": False, "account": account}
+
+        try:
+            from pydantic import BaseModel, ConfigDict
+
+            class _RawCcuInfo(BaseModel):
+                model_config = ConfigDict(extra="allow")
+
+            raw_obj = issue_fn(f"{domain}/tun/m/ccu-info", schema=_RawCcuInfo)
+            raw_d = raw_obj.model_dump() if hasattr(raw_obj, "model_dump") else {}
+            elig_gpus = [str(g).upper() for g in (raw_d.get("eligibleGpus") or []) if g]
+            inelig_gpus = [str(g).upper() for g in (raw_d.get("ineligibleGpus") or []) if g]
+            assign_cnt = int(raw_d.get("assignmentsCount") or 0)
+            bal = float(raw_d.get("currentBalance") or raw_d.get("paidComputeUnitsBalance") or 0.0)
+            if not gpu_want or gpu_want in {"CPU", "NONE", "NULL"}:
+                gpu_eligible = True
+            elif elig_gpus or inelig_gpus:
+                gpu_eligible = (gpu_want in elig_gpus) and (gpu_want not in inelig_gpus)
+            else:
+                gpu_eligible = True
+
+            acc_rec = self.repo.get_account(account)
+            if acc_rec is not None:
+                acc_rec.assignments_count = assign_cnt
+                if bal > 0:
+                    acc_rec.ccu_balance = bal
+                    acc_rec.tier = "pro"
+                self.repo.upsert_account(acc_rec, set_default_if_none=False)
+
+            return {
+                "ok": True,
+                "supported": True,
+                "account": account,
+                "gpu": gpu_want or "CPU",
+                "eligible_gpus": elig_gpus,
+                "ineligible_gpus": inelig_gpus,
+                "gpu_eligible": gpu_eligible,
+                "assignments_count": assign_cnt,
+                "ccu_balance": bal,
+            }
+        except Exception as exc:
+            return {"ok": False, "supported": True, "account": account, "error": str(exc)}
+
+    def adopt_runtime(
+        self,
+        account: str,
+        *,
+        session_name: Optional[str] = None,
+        gpu: Optional[str] = None,
+        tpu: Optional[str] = None,
+        high_mem: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Adopt an already-active remote Colab runtime (prevents timeout self-412 & Pro orphans)."""
+        account = validate_account_name(account)
+        acc_rec = self.repo.get_account(account)
+        if acc_rec is None:
+            return None
+        try:
+            client = self._client_factory(account)
+        except Exception:
+            return None
+        list_fn = getattr(client, "list_assignments", None)
+        if not callable(list_fn):
+            return None
+
+        hw_label, _, accelerator, shape = normalize_hardware(gpu=gpu, tpu=tpu, high_mem=high_mem)
+        try:
+            assignments = list_fn()
+        except Exception:
+            return None
+        if not assignments:
+            return None
+
+        target_acc_str = "NONE" if hw_label == "CPU" else hw_label.upper()
+        matched = None
+        local_by_ep = {s.endpoint: s for s in self.repo.list_sessions(account)}
+        for item in assignments:
+            item_acc = _accelerator_to_str(getattr(item, "accelerator", "")).upper()
+            if item_acc == target_acc_str:
+                matched = item
+                if item.endpoint not in local_by_ep:
+                    break
+        if matched is None:
+            return None
+
+        chosen_session = session_name
+        existing_local = local_by_ep.get(matched.endpoint)
+        if existing_local is not None:
+            chosen_session = existing_local.session_name
+        elif not chosen_session or self.repo.get_session(account, chosen_session) is not None:
+            chosen_session = f"s-{uuid.uuid4().hex[:8]}"
+
+        proxy = matched.runtime_proxy_info
+        exp_at = proxy.expires_at().isoformat() if hasattr(proxy, "expires_at") else None
+        resp_acc = _accelerator_to_str(getattr(matched, "accelerator", accelerator))
+        resp_var = _variant_to_str(getattr(matched, "variant", ""))
+        shape_label = _shape_value_to_label(getattr(matched, "machine_shape", shape or 0))
+        now_iso = utc_now_iso()
+        record = SessionRecord(
+            account=account,
+            session_name=chosen_session,
+            endpoint=matched.endpoint,
+            notebook_hash=existing_local.notebook_hash if existing_local else str(uuid.uuid4()),
+            url=proxy.url,
+            token=proxy.token,
+            token_expires_at=exp_at,
+            accelerator=resp_acc,
+            variant=resp_var,
+            machine_shape=shape_label,
+            created_at=existing_local.created_at if existing_local else now_iso,
+            last_used_at=now_iso,
+        )
+        self.repo.upsert_session(record)
+        self._refresh_account_assignments_count(account, len(assignments))
+        return {
+            "ok": True,
+            "adopted": True,
+            "account": record.account,
+            "session_name": record.session_name,
+            "endpoint": record.endpoint,
+            "hardware": "CPU" if record.accelerator == "NONE" else record.accelerator,
+            "variant": record.variant,
+            "machine_shape": record.machine_shape,
+            "url": record.url,
+            "token_expires_at": record.token_expires_at,
+            "cost_guard": {
+                "tier": acc_rec.effective_tier,
+                "teardown_recommended": acc_rec.effective_tier == "pro",
+                "idle_ttl_sec": self.config.pro_idle_ttl_sec if acc_rec.effective_tier == "pro" else None,
+            },
+            "failover_history": [],
+        }
+
+    @staticmethod
+    def _is_adoptable_assign_error(exc: Exception) -> bool:
+        if isinstance(exc, TimeoutError):
+            return True
+        if isinstance(exc, ColabRequestError):
+            status = get_status_code(exc)
+            if status in (502, 503, 504):
+                return True
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("timed out", "timeout", "rpc_timeout", "502", "503", "504", "connection"))
+
+    def snipe_runtime(
+        self,
+        *,
+        account: Optional[str] = None,
+        session_name: Optional[str] = None,
+        gpu: Optional[str] = None,
+        tpu: Optional[str] = None,
+        high_mem: bool = False,
+        auto_failover: bool = True,
+        fallback_gpus: Optional[List[str]] = None,
+        max_rounds: int = 4,
+        retry_schedule_sec: Optional[Sequence[float]] = None,
+    ) -> Dict[str, Any]:
+        """Battle-tested multi-round GPU sniping modeled on 30d8b257; Pro accounts default to L4."""
+        eff_gpu = gpu
+        if not eff_gpu and not tpu:
+            if account:
+                acc_rec = self.repo.get_account(validate_account_name(account))
+                if acc_rec is not None and acc_rec.effective_tier == "pro":
+                    eff_gpu = "L4"
+            elif self.config.routing_policy == "pro_first":
+                eff_gpu = "L4"
+            else:
+                eff_gpu = "T4"
+        return self.create_runtime(
+            account=account,
+            session_name=session_name,
+            gpu=eff_gpu,
+            tpu=tpu,
+            high_mem=high_mem,
+            auto_failover=auto_failover,
+            fallback_gpus=fallback_gpus,
+            snipe_rounds=max(1, int(max_rounds)),
+            retry_schedule_sec=retry_schedule_sec,
+        )
 
     # ------------------------------------------------------------------
     # Runtime Lifecycle & Sync
@@ -574,6 +775,65 @@ class ColabService:
         high_mem: bool = False,
         auto_failover: bool = True,
         fallback_gpus: Optional[List[str]] = None,
+        snipe_rounds: int = 1,
+        retry_schedule_sec: Optional[Sequence[float]] = None,
+        probe_eligibility: bool = True,
+        adopt_existing: bool = True,
+    ) -> Dict[str, Any]:
+        rounds_cap = max(1, int(snipe_rounds))
+        default_sched = (
+            (15.0, 25.0, 45.0, 75.0, 90.0)
+            if (gpu or "").strip().upper() in {"L4", "G4", "A100", "H100"}
+            else (4.0, 6.0, 9.0, 12.0)
+        )
+        sched = tuple(float(x) for x in (retry_schedule_sec if retry_schedule_sec is not None else default_sched))
+
+        last_outer_err: Optional[Exception] = None
+        for r_idx in range(1, rounds_cap + 1):
+            try:
+                res = self._create_runtime_once(
+                    account=account,
+                    session_name=session_name,
+                    gpu=gpu,
+                    tpu=tpu,
+                    high_mem=high_mem,
+                    auto_failover=auto_failover,
+                    fallback_gpus=fallback_gpus,
+                    probe_eligibility=probe_eligibility,
+                    adopt_existing=adopt_existing,
+                    record_rate_limit_cooldown=(r_idx == rounds_cap),
+                )
+                if rounds_cap > 1:
+                    res["snipe_rounds_used"] = r_idx
+                return res
+            except ColabBridgeError as exc:
+                last_outer_err = exc
+                if r_idx >= rounds_cap or exc.code in {
+                    "ACCOUNT_NOT_FOUND",
+                    "SESSION_EXISTS",
+                    "INVALID_HARDWARE_REQUEST",
+                    "LOW_CCU_PROTECTION",
+                    "NEED_AUTH",
+                }:
+                    raise
+                base_wait = sched[min(r_idx - 1, len(sched) - 1)] if sched else 4.0
+                time.sleep(max(0.005, base_wait * random.uniform(0.85, 1.15)))
+        assert last_outer_err is not None
+        raise last_outer_err
+
+    def _create_runtime_once(
+        self,
+        *,
+        account: Optional[str] = None,
+        session_name: Optional[str] = None,
+        gpu: Optional[str] = None,
+        tpu: Optional[str] = None,
+        high_mem: bool = False,
+        auto_failover: bool = True,
+        fallback_gpus: Optional[List[str]] = None,
+        probe_eligibility: bool = True,
+        adopt_existing: bool = True,
+        record_rate_limit_cooldown: bool = True,
     ) -> Dict[str, Any]:
         if fallback_gpus and not tpu:
             gpu_chain: List[Optional[str]] = []
@@ -593,6 +853,9 @@ class ColabService:
                             tpu=None,
                             high_mem=high_mem,
                             auto_failover=auto_failover,
+                            probe_eligibility=probe_eligibility,
+                            adopt_existing=adopt_existing,
+                            record_rate_limit_cooldown=record_rate_limit_cooldown,
                         )
                         if pos > 0:
                             res["hardware_fallback"] = {
@@ -631,6 +894,9 @@ class ColabService:
             tpu=tpu,
             high_mem=high_mem,
             auto_failover=auto_failover,
+            probe_eligibility=probe_eligibility,
+            adopt_existing=adopt_existing,
+            record_rate_limit_cooldown=record_rate_limit_cooldown,
         )
 
     def _create_runtime_single_hw(
@@ -642,6 +908,9 @@ class ColabService:
         tpu: Optional[str] = None,
         high_mem: bool = False,
         auto_failover: bool = True,
+        probe_eligibility: bool = True,
+        adopt_existing: bool = True,
+        record_rate_limit_cooldown: bool = True,
     ) -> Dict[str, Any]:
         self.repo.clear_expired_cooldowns()
         hw_label, variant, accelerator, shape = normalize_hardware(gpu=gpu, tpu=tpu, high_mem=high_mem)
@@ -693,6 +962,45 @@ class ColabService:
             else:
                 while self.repo.get_session(cand.account, chosen_session) is not None:
                     chosen_session = f"s-{uuid.uuid4().hex[:8]}"
+
+            if probe_eligibility and hw_label != "CPU":
+                probe = self.probe_account_eligibility(cand.account, gpu=hw_label)
+                if probe.get("ok"):
+                    if not probe.get("gpu_eligible", True):
+                        inelig_exc = ColabBridgeError(
+                            f"Account '{cand.account}' is currently ineligible for {hw_label} per ccu-info.",
+                            code="GPU_INELIGIBLE",
+                            details={"account": cand.account, "hardware": hw_label, "probe": probe},
+                        )
+                        last_error = inelig_exc
+                        exp_iso = (
+                            self._record_account_cooldown(cand.account, "rate_limit", bucket)
+                            if record_rate_limit_cooldown
+                            else utc_now_iso()
+                        )
+                        failover_history.append(
+                            {
+                                "account": cand.account,
+                                "reason": "gpu_ineligible",
+                                "cooldown_bucket": bucket,
+                                "cooldown_until": exp_iso,
+                                "message": inelig_exc.message,
+                            }
+                        )
+                        if explicit_acc is not None or not auto_failover or idx == len(candidates) - 1:
+                            raise inelig_exc
+                        continue
+                    if int(probe.get("assignments_count") or 0) > 0 and adopt_existing:
+                        adopted = self.adopt_runtime(
+                            cand.account,
+                            session_name=chosen_session,
+                            gpu=gpu,
+                            tpu=tpu,
+                            high_mem=high_mem,
+                        )
+                        if adopted is not None:
+                            adopted["failover_history"] = failover_history
+                            return adopted
 
             notebook_hash = uuid.uuid4()
             try:
@@ -760,11 +1068,30 @@ class ColabService:
                     res_payload["warnings"] = warnings
                 return res_payload
             except Exception as exc:
+                if adopt_existing and self._is_adoptable_assign_error(exc):
+                    adopted = self.adopt_runtime(
+                        cand.account,
+                        session_name=chosen_session,
+                        gpu=gpu,
+                        tpu=tpu,
+                        high_mem=high_mem,
+                    )
+                    if adopted is not None:
+                        adopted["failover_history"] = failover_history
+                        return adopted
+
                 last_error = exc
                 classified = classify_error_for_failover(exc, hardware_bucket=bucket)
                 if classified:
                     kind, cd_bucket = classified
-                    exp_iso = self._record_account_cooldown(cand.account, kind, cd_bucket)
+                    if kind == "forbidden_transient":
+                        self.repo.remove_session(cand.account, chosen_session)
+                    should_cd = not (kind == "rate_limit" and not record_rate_limit_cooldown)
+                    exp_iso = (
+                        self._record_account_cooldown(cand.account, kind, cd_bucket)
+                        if should_cd
+                        else utc_now_iso()
+                    )
                     failover_history.append(
                         {
                             "account": cand.account,
@@ -807,8 +1134,10 @@ class ColabService:
             details["status_code"] = status
             if status == 429:
                 code = "QUOTA_EXCEEDED"
-            elif status in (401, 403):
+            elif status == 401:
                 code = "NEED_AUTH"
+            elif status == 403:
+                code = "FORBIDDEN_TRANSIENT"
             else:
                 code = "COLAB_API_ERROR"
             return ColabBridgeError(str(exc), code=code, details=details)
@@ -1237,6 +1566,11 @@ class ColabService:
                     allow_stdin=False,
                     timeout=eff_timeout,
                 )
+            except Exception as exc:
+                low_msg = str(exc).lower()
+                if any(tok in low_msg for tok in ("404", "no longer active", "sessionnotfound", "not found")):
+                    self.repo.remove_session(s.account, s.session_name)
+                raise
             finally:
                 with contextlib.suppress(Exception):
                     runtime.stop(shutdown_kernel=False)

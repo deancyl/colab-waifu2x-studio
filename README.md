@@ -4,7 +4,7 @@
 
 **本地零显卡 / 零 PyTorch 的 Google Colab 多架构万能图像超分、人像精修与单步扩散全套方案**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.1.0)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/deancyl/colab-waifu2x-studio/blob/main/colab-bridge/examples/colab_waifu2x_studio.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d?style=flat-square)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776ab?style=flat-square)](https://www.python.org/)
@@ -109,7 +109,7 @@ cd colab-waifu2x-studio
 ```text
 colab-waifu2x-studio/
 ├── setup.ps1                                # Windows 一键全量部署脚本（Plugin + GUI + 快捷方式）
-├── CHANGELOG.md                             # v1.0.0 版本更新日志
+├── CHANGELOG.md                             # 版本更新日志（含 v1.1.0 / v1.0.0）
 ├── docs/wiki/                               # 完整多页百科文档（与 GitHub Wiki 同步）
 ├── colab-bridge/                            # Google Colab 多账号 OAuth/Runtime/Jupyter 桥接与引擎
 │   ├── src/                                 # MCP Server、多账号路由器、Storage、AuthManager

@@ -4,7 +4,7 @@
 
 **Zero-Local-GPU, Multi-Account Google Colab Image Super-Resolution, Face Restoration & One-Step Diffusion Suite**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.1.0)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/deancyl/colab-waifu2x-studio/blob/main/colab-bridge/examples/colab_waifu2x_studio.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d?style=flat-square)](LICENSE)
 

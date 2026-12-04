@@ -51,7 +51,7 @@ TPU_MAP: Dict[str, Accelerator] = {
 }
 
 HEAVY_PRO_BUCKETS: Set[str] = {"L4", "G4", "A100", "H100", "V5E1", "V6E1"}
-HIGH_COST_GPUS: Set[str] = {"A100", "H100"}
+HIGH_COST_GPUS: Set[str] = {"G4", "A100", "H100"}
 
 
 def normalize_hardware(
@@ -148,8 +148,12 @@ def classify_error_for_failover(
         body = (exc.response_body or str(exc) or "").lower()
         if status == 412 or "too many" in body:
             return ("too_many_assignments", "ALL")
-        if status in (401, 403):
+        if status == 401 or any(
+            kw in body for kw in ("invalid_grant", "re-authenticate", "unauthorized")
+        ):
             return ("auth", "ALL")
+        if status == 403 or "forbidden" in body:
+            return ("forbidden_transient", hardware_bucket)
         if status == 429 or any(
             kw in body
             for kw in (
@@ -182,6 +186,7 @@ def compute_cooldown_expiry(
         "quota": cooldown_cfg.quota,
         "too_many_assignments": cooldown_cfg.too_many_assignments,
         "rate_limit": cooldown_cfg.rate_limit,
+        "forbidden_transient": min(180, cooldown_cfg.rate_limit),
         "auth": cooldown_cfg.rate_limit,
     }
     seconds = max(30, int(mapping.get(kind, cooldown_cfg.quota)))

@@ -1,11 +1,12 @@
 """Tests for smart multi-account routing, hardware mapping, cooldowns, and failover classification."""
 
 import sys
+from types import SimpleNamespace
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from colab_cli.client import Accelerator, Shape, TooManyAssignmentsError, Variant
+from colab_cli.client import Accelerator, ColabRequestError, Shape, TooManyAssignmentsError, Variant
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
@@ -16,11 +17,14 @@ from models import (
     AccountNotFoundError,
     AccountRecord,
     ColabBridgeError,
+    CooldownConfig,
     NoEligibleAccountError,
 )
 from router import (
+    HIGH_COST_GPUS,
     AccountRouter,
     classify_error_for_failover,
+    compute_cooldown_expiry,
     normalize_hardware,
 )
 
@@ -140,6 +144,7 @@ class RouterTests(unittest.TestCase):
             self.router.select_candidates([a1, a2], explicit_account="missing", now=self.now)
 
     def test_error_classification(self) -> None:
+        self.assertIn("G4", HIGH_COST_GPUS)
         self.assertEqual(
             classify_error_for_failover(TooManyAssignmentsError("412"), hardware_bucket="T4"),
             ("too_many_assignments", "ALL"),
@@ -147,6 +152,21 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(
             classify_error_for_failover(AccountAuthError("revoked"), hardware_bucket="CPU"),
             ("auth", "ALL"),
+        )
+        err_403 = ColabRequestError("HTTP 403 Forbidden", None, SimpleNamespace(status_code=403))
+        self.assertEqual(
+            classify_error_for_failover(err_403, hardware_bucket="T4"),
+            ("forbidden_transient", "T4"),
+        )
+        err_401 = ColabRequestError("HTTP 401 Unauthorized", None, SimpleNamespace(status_code=401))
+        self.assertEqual(
+            classify_error_for_failover(err_401, hardware_bucket="T4"),
+            ("auth", "ALL"),
+        )
+        exp_403 = compute_cooldown_expiry("forbidden_transient", CooldownConfig(), now=self.now)
+        self.assertLessEqual(
+            (datetime.fromisoformat(exp_403) - self.now).total_seconds(),
+            180.0,
         )
 
 

@@ -2,6 +2,18 @@
 
 All notable changes to **Colab Waifu2x Studio** are documented in this file.
 
+## [1.1.0] - 2026-12-04
+
+Focused on GPU allocation reliability, multi-round sniping, self-healing runtime adoption, and stricter Pro CCU guardrails across `colab-bridge` and Antigravity Skills.
+
+### Cloud Bridge & GPU Sniping Hardening (`colab-bridge`)
+- **Zero-Side-Effect `ccu-info` Preflight (`probe_account_eligibility`)**: Probes `GET /tun/m/ccu-info` (`eligibleGpus`, `ineligibleGpus`, `assignmentsCount`, `currentBalance`) prior to `/assign`, cleanly skipping GPU-ineligible accounts (`GPU_INELIGIBLE`) without polluting cooldowns; also attaches `eligible_gpus` / `ineligible_gpus` to `list_accounts(refresh_usage=True)`.
+- **Adopt-First Runtime Recovery (`adopt_runtime`)**: Automatically adopts already-active remote Colab runtimes via `list_assignments()` when `assignmentsCount > 0` or `/assign` raises timeout / HTTP `502`/`503`/`504`/connection errors, preventing self-`412` lockouts and billed Pro orphan VMs.
+- **Multi-Round Jittered GPU Sniping (`snipe_runtime` & `snipe_rounds` MCP param)**: Added `snipe_rounds` support on `colab_create_runtime` and `ColabService.snipe_runtime` with jittered backoff (`(4, 6, 9, 12)s` for Free T4 and `(15, 25, 45, 75, 90)s` for Pro `L4`/`G4`/`A100`/`H100`) without triggering premature `600s` lockouts between intermediate rounds.
+- **HTTP `403` vs `401` & Zombie `404` Self-Heal**: Treats transient HTTP `403` as `FORBIDDEN_TRANSIENT` (~`180s` session-clearing cooldown) instead of falsely marking the account `NEED_AUTH`; auto-prunes dead local session records when execution hits `404` / `no longer active`.
+- **Pro Cost Guardrails & `L4` Default**: Added `G4` to `HIGH_COST_GPUS` (`{"G4", "A100", "H100"}`) under `LOW_CCU_PROTECTION`, and updated `snipe_runtime` plus `/colab` & `/colab-waifu2x` skill rules so Pro GPU tasks default to **`L4`** unless explicitly overridden.
+- **Test Coverage**: Expanded `tests/test_router.py` and `tests/test_colab_service.py` covering `G4` cost gating, `403`/`401` classification, `ccu-info` preflight skipping, timeout/503 adoption, and multi-round Pro `L4` sniping.
+
 ## [1.0.0] - 2026-12-02
 
 Initial public **v1.0.0** release combining the cloud multi-architecture engine, Windows zero-PyTorch desktop GUI client, standalone Google Colab notebook, and Antigravity MCP + Skill bundle.

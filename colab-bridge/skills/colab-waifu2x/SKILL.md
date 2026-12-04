@@ -80,7 +80,7 @@ description: >-
      - 传统 `spandrel` 模型 → **无缝降级至同账号纯 CPU (`session_name="waifu2x-cpu-task"`, 不传 `gpu`)** 或跨空闲 Free 账号试 T4；
      - `SeedVR2 3B` 生成式模型 → 改派其他空闲账号试 T4 或询问是否启用健康 Pro 账号（严禁落到 12.7GB Free CPU）。
    - **显式纯 CPU 要求**：直接创建/复用 Free 账号 `session_name="waifu2x-cpu-task"`（0 CCU 消耗）。
-   - **Pro 账号防漏费**：若使用 Pro 账号，必须注入 `WAIFU2X_MAX_RUNTIME_SEC="1800"` 并在取回产物后**立即 `colab_stop_runtime` 销毁**。
+   - **Pro 账号默认 `L4` 与防漏费**：凡使用 Pro 账号跑 GPU 任务（除非用户显式指定其他卡），**默认统一传入 `gpu="L4"`**（24GB VRAM + `Tile=640`，不默认开 `T4`，未经确认禁升 `A100`/`H100`/`G4`）；必须注入 `WAIFU2X_MAX_RUNTIME_SEC="1800"` 并在取回产物后**立即 `colab_stop_runtime` 销毁**。
 2. **禁止冷启动用 `colab_run_ephemeral`**：统一使用具名会话 + 异步 `WAIFU2X_MODE="start"`（热实例单张轻图可同步 `WAIFU2X_MODE="run"`）。
 3. **远程路径铁律（无前导 `/`）**：
    - 脚本：`content/waifu2x_bin/colab_waifu2x.py`

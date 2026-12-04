@@ -34,7 +34,7 @@ smart Pro-first routing/failover.
   - High-RAM: `high_mem=true` (available for CPU/T4/A100/etc., requires Pro/Pro+)
 - **Strict Free vs. Pro Rules**:
   - **Free accounts (e.g. `free_acc`)**: ideal for smoke-testing, dependency verification, single T4 jobs, and interruptible chunks. May reuse a warm named session briefly during interactive back-and-forth, **never** kill an active user-owned Free job unprompted.
-  - **Pro accounts (e.g. `pro_acc`)**: **NEVER debug or keep a Pro GPU idle!** Validate code locally or smoke-test on Free T4 first ("Three-Stage Rocket"), batch workloads, default to **`L4`** for Pro GPU work, and **require explicit user confirmation before allocating `A100`/`H100`**. Always tear down Pro runtimes immediately via `colab_stop_runtime(...)` once outputs are downloaded.
+  - **Pro accounts (e.g. `pro_acc`)**: **NEVER debug or keep a Pro GPU idle!** Validate code locally or smoke-test on Free T4 first ("Three-Stage Rocket"), batch workloads, **always default to `gpu="L4"` whenever using a `pro` account for GPU work (do NOT default Pro runs to `T4`, and require explicit user confirmation before allocating `A100`/`H100`/`G4`)**. Always tear down Pro runtimes immediately via `colab_stop_runtime(...)` once outputs are downloaded.
   - A local daemon watchdog reaps idle **Pro** runtimes after `pro_idle_ttl_sec` (default 15 min) and **never** touches Free accounts; long scripts also accept `*_MAX_RUNTIME_SEC` for remote `runtime.unassign()` self-destruct protection.
 - Prefer `colab_run_ephemeral(...)` for one-off lightweight jobs so the runtime is automatically unassigned as soon as execution completes.
 
@@ -43,8 +43,13 @@ smart Pro-first routing/failover.
   `colab_create_runtime`, or `colab_run_ephemeral`. Explicit accounts are never silently switched.
 - **Auto-routing (`account` omitted, default `cost_aware` policy)**:
   - For lightweight requests (`CPU` or standard `T4` with `high_mem=false`): prefers **Free accounts first** (zero CCU drain), falling back to Pro only when Free accounts are busy/in cooldown.
-  - For heavy/Pro hardware (`L4`, `G4`, `A100`, `H100`, `V5E1`, `V6E1`, or `high_mem=true`): prefers **healthy-CCU `pro` accounts first** (`ccu_balance >= pro_low_ccu_threshold`, default `15.0`).
-  - **Low-CCU Protection (`LOW_CCU_PROTECTION`)**: If all Pro accounts drop below `15.0` CCU, auto-routing blocks unattended `A100`/`H100` allocation and surfaces `low_ccu_warnings` in `colab_list_accounts`.
+  - For heavy/Pro hardware (`L4`, `G4`, `A100`, `H100`, `V5E1`, `V6E1`, or `high_mem=true`): prefers **healthy-CCU `pro` accounts first** (`ccu_balance >= pro_low_ccu_threshold`, default `15.0`). Whenever explicitly calling or falling back to a `pro` account for GPU work without a user-specified GPU override, **default to `gpu="L4"`**.
+  - **Low-CCU Protection (`LOW_CCU_PROTECTION`)**: If all Pro accounts drop below `15.0` CCU, auto-routing blocks unattended `G4`/`A100`/`H100` allocation and surfaces `low_ccu_warnings` in `colab_list_accounts`.
+  - **Battle-Tested GPU Sniping Protocol (from `30d8b257` Watchdog)**:
+    1. **Read-only `ccu-info` preflight before `/assign`**: Inspect `eligibleGpus`, `assignmentsCount`, and `currentBalance` via `colab_get_usage` / `probe_account_eligibility` before hammering `/assign`; skip ineligible accounts cleanly instead of triggering long cooldowns.
+    2. **Adopt-First (`assignmentsCount > 0` or Timeout/503)**: When `assignmentsCount > 0` or `/assign` fails with timeout/`502`/`503`/`504`, run `colab_list_runtimes(sync_remote=True)` / `adopt_runtime` **first** to reclaim already-created remote GPUs (prevents self-412 and orphan billed Pro VMs).
+    3. **HTTP `403` vs `401` & Zombie `404` Self-Heal**: Treat transient `403` (`FORBIDDEN_TRANSIENT`) as a short ~180s session-clearing cooldown (never mark account dead like `401`); on `404` / `no longer active`, prune stale local session and rotate to a fresh `session_name` (`-e1`, `-e2`); on mid-run transport disconnect, probe existing warm session (`auto_create=False`) before acquiring a second card.
+    4. **Multi-Round Jittered Sniping**: Pass `snipe_rounds=4` to `colab_create_runtime` (or `ColabService.snipe_runtime`) to loop across eligible accounts with jittered backoff (`(4,6,9,12)`s Free T4 / `(15,25,45,75,90)`s Pro `L4`) without polluting `600s` lockouts between waves.
   - If runtime allocation hits `TOO_MANY_ASSIGNMENTS` (412) or `QUOTA_EXCEEDED` (429), it records a cooldown on that account and fails over to the next eligible account, returning `failover_history`.
 
 ### 4. Concurrent Multi-Account Execution (`colab_exec_multi`)
@@ -58,7 +63,7 @@ smart Pro-first routing/failover.
 ### 5. Files, Plots & Transparent Reporting
 - Use `colab_upload_file`, `colab_download_file`, and `colab_list_files` to move datasets or artifacts.
 - Matplotlib/rich image outputs (`image/png`, `image/jpeg`) are saved locally under
-  `<colab-bridge>/data/outputs/`. Always share clickable `file://`
+  `<colab-bridge>\data\outputs\`. Always share clickable `file://`
   links for saved images or downloaded files.
 - Always surface `failover_history`, `teardown_warning`, or `NEED_AUTH` / quota cooldown details
   explicitly to the user.
@@ -73,4 +78,4 @@ smart Pro-first routing/failover.
 
 ### 8. Architecture-Aware Image Super-Resolution, Face Restoration & SeedVR2 (`colab-waifu2x`)
 - For image super-resolution, denoising, zero-`basicsr` face restoration (`GFPGAN v1.4` / `CodeFormer`), and one-step generative diffusion (`SeedVR2 3B Q4/FP8`) across 21 built-in models (SPAN, OmniSR, SRVGGNetCompact, RealPLKSR, RRDBNet/UltraSharp/Remacri/Siax, DAT/DAT2/HAT/SwinIR, SCUNet, SeedVR2) plus arbitrary OpenModelDB/HuggingFace URLs, use the dedicated **`colab-waifu2x`** skill (`skills/colab-waifu2x/SKILL.md`).
-- Supports Free T4-first routing with automatic 503->CPU fallback, per-architecture CPU/T4 tuning profiles (`auto` tile/pad/batch), L1+L2 resumable Google Drive backup, the local desktop GUI client (`tools/colab-waifu2x-gui/`), and the standalone notebook (`examples/colab_waifu2x_studio.ipynb`).
+- Supports Free T4-first routing with automatic 503->CPU fallback, per-architecture CPU/T4 tuning profiles (`auto` tile/pad/batch), L1+L2 resumable Google Drive backup, the local desktop GUI client (`colab-waifu2x-gui/`), and the standalone notebook (`examples/colab_waifu2x_studio.ipynb`).

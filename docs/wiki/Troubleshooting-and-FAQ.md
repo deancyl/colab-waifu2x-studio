@@ -22,3 +22,7 @@
 
 ## 6. Colab 容器返回 `AttributeError: module 'cv2' has no attribute 'CascadeClassifier'` 吗？
 - 这是 Colab Python 3.13 预装 **OpenCV 5.0.0** 导致的旧版接口兼容性问题，本仓库 **v1.0.0 已彻底修复**：改用 OpenCV 内置 `cv2.FaceDetectorYN` (YuNet) + FFHQ 5 点仿射对齐，不再依赖 `CascadeClassifier`。
+
+## 7. 为什么申请 GPU 时会出现 412 冲突、403 瞬断或 404 僵尸会话？（v1.1.0 已加固）
+- **预检与无损领养（Adopt-First）**：`colab-bridge` 在调用 `/assign` 前先只读探测 `ccu-info` 的 `eligibleGpus` 与 `assignmentsCount`；若遇超时/`502`/`503`/`504`，会先调用 `list_assignments()` 自动领养后端已落地的运行中实例，避免自致 `HTTP 412` 或遗留 Pro 计费孤儿容器。
+- **多轮抖动抢卡（`snipe_rounds`）与 403/404 自愈**：瞬态 `HTTP 403` 会作为短期会话清理冷却（最长 `180s`）而非误判失效；遇 `404 / no longer active` 自动清理本地僵尸会话记录；使用 `snipe_rounds` 可在多轮间以抖动退避重试且不提前污染 `600s` 冷却窗口。

@@ -133,8 +133,9 @@ def create_mcp_server(service: Optional[ColabService] = None) -> _BaseMCPServer:
         high_mem: bool = False,
         auto_failover: bool = True,
         fallback_gpus: Optional[List[str]] = None,
+        snipe_rounds: int = 1,
     ) -> Dict[str, Any]:
-        """Allocate a Colab runtime (CPU, GPU: T4/L4/G4/A100/H100, or TPU: V5E1/V6E1) with optional fast fallback_gpus."""
+        """Allocate a Colab runtime (CPU, GPU: T4/L4/G4/A100/H100, or TPU: V5E1/V6E1) with optional pre-flight sniping rounds & fast fallback_gpus."""
         return _run_tool(
             svc.create_runtime,
             account=account,
@@ -144,6 +145,7 @@ def create_mcp_server(service: Optional[ColabService] = None) -> _BaseMCPServer:
             high_mem=high_mem,
             auto_failover=auto_failover,
             fallback_gpus=fallback_gpus,
+            snipe_rounds=snipe_rounds,
         )
 
     @server.tool()
