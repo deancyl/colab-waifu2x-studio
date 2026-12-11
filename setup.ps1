@@ -18,7 +18,7 @@ $BridgeDir = Join-Path $RootDir "colab-bridge"
 $GuiDir = Join-Path $RootDir "colab-waifu2x-gui"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Colab Waifu2x Studio v1.1.0 - 一键环境初始化 (Windows)" -ForegroundColor Cyan
+Write-Host "  Colab Waifu2x Studio v1.2.0 - 一键环境初始化 (Windows)" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Setup colab-bridge (+ optional Antigravity plugin/skill registration)

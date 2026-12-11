@@ -1447,32 +1447,61 @@ class Waifu2xJobManager:
                 _set_shard(session_name=session_name, gpu=gpu_arg, actual_hardware=("T4 GPU" if gpu_arg else "CPU"))
             else:
                 _log(f"正在分配新运行时 {session_name} ...")
-                try:
-                    self.adapter.create_runtime(account=account, session_name=session_name, gpu=gpu_arg)
-                    _log(f"运行时 {session_name} ({'GPU T4' if gpu_arg else '纯 CPU'}) 已分配就绪。")
-                    _set_shard(session_name=session_name, gpu=gpu_arg, actual_hardware=("T4 GPU" if gpu_arg else "CPU"))
-                except BridgeAdapterError as rt_exc:
-                    err_low = f"{rt_exc.code} {rt_exc}".lower()
-                    is_auth_err = any(tok in err_low for tok in ("401", "invalid_grant", "unauthorized", "token expired"))
-                    is_seedvr2_model = "seedvr2" in str(opts.get("model") or "").lower()
-                    if gpu_arg and allow_cpu_fallback and not is_auth_err:
-                        if is_seedvr2_model and not is_pro:
-                            raise BridgeAdapterError(
-                                "SeedVR2 3B 单步扩散需要 T4 GPU 或 ≥24GB 内存；当前 Free 账号 T4 申请失败，"
-                                "无法安全降级至 12.7GB 免费 CPU。请换其他账号重试 T4，或改选 SPAN / OmniSR / 4x-UltraSharp。",
-                                code="SEEDVR2_NEEDS_GPU",
-                            ) from rt_exc
-                        _log(f"⚡ GPU T4 暂时不可用 ({rt_exc.code})，自动无缝切换至纯 CPU 优化模式继续执行...")
-                        gpu_arg = None
-                        session_name = self.default_session_name
-                        _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (T4降级)")
-                        if _has_warm(session_name):
-                            _log(f"命中存活 CPU 热实例 {session_name}，跳过冷分配。")
+                wait_for_t4 = bool(opts.get("wait_for_t4", False))
+                wait_timeout_sec = max(1.0, float(opts.get("wait_t4_timeout_sec") or 1800.0))
+                wait_interval_sec = max(0.02, float(opts.get("wait_t4_interval_sec") or 60.0))
+                wait_started = time.monotonic()
+                wait_deadline = wait_started + wait_timeout_sec
+                wait_attempt = 0
+                while True:
+                    wait_attempt += 1
+                    try:
+                        self.adapter.create_runtime(account=account, session_name=session_name, gpu=gpu_arg)
+                        _log(f"运行时 {session_name} ({'GPU T4' if gpu_arg else '纯 CPU'}) 已分配就绪。")
+                        _set_shard(session_name=session_name, gpu=gpu_arg, actual_hardware=("T4 GPU" if gpu_arg else "CPU"))
+                        break
+                    except BridgeAdapterError as rt_exc:
+                        err_low = f"{rt_exc.code} {rt_exc}".lower()
+                        is_auth_err = any(tok in err_low for tok in ("401", "invalid_grant", "unauthorized", "token expired"))
+                        is_seedvr2_model = "seedvr2" in str(opts.get("model") or "").lower()
+                        can_queue_t4 = (
+                            bool(gpu_arg)
+                            and wait_for_t4
+                            and (not is_auth_err)
+                            and ((not allow_cpu_fallback) or (is_seedvr2_model and not is_pro))
+                        )
+                        if can_queue_t4 and time.monotonic() < wait_deadline:
+                            elapsed_s = int(time.monotonic() - wait_started)
+                            _set_shard(
+                                stage="waiting_t4_queue",
+                                actual_hardware="等待 T4 排队 (0 CCU)",
+                                current_item=f"暂无空闲 T4 · 第 {wait_attempt} 轮 · 已等 {elapsed_s}s",
+                            )
+                            _log(f"⏳ 暂无空闲 T4，低频排队等待中（第 {wait_attempt} 轮 · 已等 {elapsed_s}s · 0 CCU 消耗）...")
+                            rem = max(0.0, wait_deadline - time.monotonic())
+                            if cancel_ev.wait(min(wait_interval_sec, rem)) or self._stop_all.is_set():
+                                _set_shard(state="cancelled", stage="cancelled")
+                                return
+                            continue
+                        if gpu_arg and allow_cpu_fallback and not is_auth_err:
+                            if is_seedvr2_model and not is_pro:
+                                raise BridgeAdapterError(
+                                    "SeedVR2 3B 单步扩散需要 T4 GPU 或 ≥24GB 内存；当前 Free 账号 T4 申请失败，"
+                                    "无法安全降级至 12.7GB 免费 CPU。请换其他账号重试 T4，或改选 SPAN / OmniSR / 4x-UltraSharp。",
+                                    code="SEEDVR2_NEEDS_GPU",
+                                ) from rt_exc
+                            _log(f"⚡ GPU T4 暂时不可用 ({rt_exc.code})，自动无缝切换至纯 CPU 优化模式继续执行...")
+                            gpu_arg = None
+                            session_name = self.default_session_name
+                            _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (T4降级)")
+                            if _has_warm(session_name):
+                                _log(f"命中存活 CPU 热实例 {session_name}，跳过冷分配。")
+                            else:
+                                self.adapter.create_runtime(account=account, session_name=session_name, gpu=None)
+                                _log(f"CPU 运行时 {session_name} 已就绪。")
+                            break
                         else:
-                            self.adapter.create_runtime(account=account, session_name=session_name, gpu=None)
-                            _log(f"CPU 运行时 {session_name} 已就绪。")
-                    else:
-                        raise
+                            raise
             created_or_used = True
 
             if cancel_ev.is_set() or self._stop_all.is_set():
@@ -2172,36 +2201,70 @@ class Waifu2xJobManager:
                         created_or_used = True
                         _log("命中存活 T4 热实例！")
                     else:
-                        try:
+                        wait_for_t4 = bool(opts.get("wait_for_t4", False))
+                        wait_timeout_sec = max(1.0, float(opts.get("wait_t4_timeout_sec") or 1800.0))
+                        wait_interval_sec = max(0.02, float(opts.get("wait_t4_interval_sec") or 60.0))
+                        wait_started = time.monotonic()
+                        wait_deadline = wait_started + wait_timeout_sec
+                        wait_attempt = 0
+                        while True:
+                            wait_attempt += 1
+                            if cancel_ev.is_set() or self._stop_all.is_set():
+                                _set_shard(state="cancelled", stage="cancelled")
+                                return
                             if t4_winner_ev.is_set():
                                 _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
                                 return
-                            self.adapter.create_runtime(account=account, session_name="waifu2x-t4-task", gpu="T4")
-                            t4_acquired = True
-                            created_or_used = True
-                        except BridgeAdapterError as rt_exc:
-                            err_low = f"{rt_exc.code} {rt_exc}".lower()
-                            is_auth_err = any(tok in err_low for tok in ("401", "invalid_grant", "unauthorized", "token expired"))
-                            if allow_cpu_fallback and not is_auth_err:
-                                if t4_winner_ev.is_set():
-                                    _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                                    _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4，本节点不再申请 CPU。")
-                                    return
-                                reason_tag = "代理/网络波动" if any(k in err_low for k in ("proxy", "remote", "connection", "timeout")) else "503/配额冷却"
-                                _log(f"⚡ T4 竞速未命中（{reason_tag}），自动切入多账号纯 CPU 动态 Tile 任务池...")
-                                gpu_arg = None
-                                session_name = self.default_session_name
-                                _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (T4降级·拆块)")
-                            elif race_only:
-                                if t4_winner_ev.is_set():
-                                    _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                                    _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4 接管 SeedVR2，本节点让位。")
-                                    return
-                                raise BridgeAdapterError(
-                                    "SeedVR2 3B 需要 T4 GPU；本账号暂未抢到 T4（503/冷却），已拦截不降级至 12.7GB 免费 CPU。",
-                                    code="SEEDVR2_NEEDS_GPU",
-                                ) from rt_exc
-                            else:
+                            try:
+                                self.adapter.create_runtime(account=account, session_name="waifu2x-t4-task", gpu="T4")
+                                t4_acquired = True
+                                created_or_used = True
+                                break
+                            except BridgeAdapterError as rt_exc:
+                                err_low = f"{rt_exc.code} {rt_exc}".lower()
+                                is_auth_err = any(tok in err_low for tok in ("401", "invalid_grant", "unauthorized", "token expired"))
+                                if allow_cpu_fallback and not is_auth_err:
+                                    if t4_winner_ev.is_set():
+                                        _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
+                                        _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4，本节点不再申请 CPU。")
+                                        return
+                                    reason_tag = "代理/网络波动" if any(k in err_low for k in ("proxy", "remote", "connection", "timeout")) else "503/配额冷却"
+                                    _log(f"⚡ T4 竞速未命中（{reason_tag}），自动切入多账号纯 CPU 动态 Tile 任务池...")
+                                    gpu_arg = None
+                                    session_name = self.default_session_name
+                                    _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (T4降级·拆块)")
+                                    break
+                                if wait_for_t4 and (not is_auth_err) and time.monotonic() < wait_deadline:
+                                    if t4_winner_ev.is_set():
+                                        _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
+                                        _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4，本节点结束排队让位。")
+                                        return
+                                    elapsed_s = int(time.monotonic() - wait_started)
+                                    _set_shard(
+                                        stage="waiting_t4_queue",
+                                        actual_hardware="等待 T4 排队 (0 CCU)",
+                                        current_item=f"暂无空闲 T4 · 第 {wait_attempt} 轮 · 已等 {elapsed_s}s",
+                                    )
+                                    _log(f"⏳ 暂无空闲 T4，低频排队等待中（第 {wait_attempt} 轮 · 已等 {elapsed_s}s · 0 CCU 消耗）...")
+                                    slice_end = min(wait_deadline, time.monotonic() + wait_interval_sec)
+                                    while time.monotonic() < slice_end:
+                                        if cancel_ev.is_set() or self._stop_all.is_set():
+                                            _set_shard(state="cancelled", stage="cancelled")
+                                            return
+                                        if t4_winner_ev.is_set():
+                                            _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
+                                            return
+                                        cancel_ev.wait(min(0.2, max(0.01, slice_end - time.monotonic())))
+                                    continue
+                                if race_only:
+                                    if t4_winner_ev.is_set():
+                                        _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
+                                        _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4 接管 SeedVR2，本节点让位。")
+                                        return
+                                    raise BridgeAdapterError(
+                                        "SeedVR2 3B 需要 T4 GPU；本账号暂未抢到 T4（503/冷却），已拦截不降级至 12.7GB 免费 CPU。",
+                                        code="SEEDVR2_NEEDS_GPU",
+                                    ) from rt_exc
                                 raise
 
                     if t4_acquired:

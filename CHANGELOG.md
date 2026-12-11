@@ -2,6 +2,19 @@
 
 All notable changes to **Colab Waifu2x Studio** are documented in this file.
 
+## [1.2.0] - 2026-12-11
+
+Hardened `colab-bridge` for upstream Colab API & `google-colab-cli 0.8.1` compatibility, and added optional zero-CCU low-frequency GPU queue waiting.
+
+### Cloud Bridge & CLI Compatibility (`colab-bridge`)
+- **`G4` / `H100` Single-Shape High-RAM Guard (`router.py`)**: Added `SINGLE_SHAPE_ACCELERATORS` (`L4`, `G4`, `H100`, `V5E1`, `V6E1`) so `normalize_hardware(..., high_mem=True)` never passes `Shape.HIGH_RAM` to single-shape accelerators where Colab rejects it.
+- **`google-colab-cli >= 0.8.1` & `doctor` Version Gate**: Upgraded minimum requirement to `google-colab-cli>=0.8.1` (resolving Dec 2 `/colab/ssh` HTTP `403` Origin rejection) and added `google_colab_cli_version` verification in `src/main.py doctor`.
+- **Zero-CCU Low-Frequency Queue Wait (`wait_timeout_sec`)**: Added optional `wait_timeout_sec` to `ColabService.create_runtime`, `snipe_runtime`, and MCP tool `colab_create_runtime` (~60s jittered polling without burning CCU or polluting rate-limit cooldowns).
+- **Skill Guidance (`/colab`)**: Documented random `40 GB` / `80 GB` `A100` allocation burn-rate variance and `setsid` detached daemon best practices.
+
+### Desktop GUI (`colab-waifu2x-gui`)
+- **Optional Patient T4 Queue (`wait_for_t4`)**: Added a conditional opt-in checkbox (`⏳ 无空闲 T4 时耐心排队`) shown when running `SeedVR2 3B` or `仅用 GPU T4` mode—polls every 60s for up to 30 min at 0 CCU with live progress cards and instant cancel responsiveness.
+
 ## [1.1.0] - 2026-12-04
 
 Focused on GPU allocation reliability, multi-round sniping, self-healing runtime adoption, and stricter Pro CCU guardrails across `colab-bridge` and Antigravity Skills.

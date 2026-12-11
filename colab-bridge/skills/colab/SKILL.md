@@ -31,7 +31,9 @@ smart Pro-first routing/failover.
   - Default: CPU (`gpu=None, tpu=None`)
   - GPU: `T4`, `L4`, `G4`, `A100`, `H100`
   - TPU: `V5E1`, `V6E1`
-  - High-RAM: `high_mem=true` (available for CPU/T4/A100/etc., requires Pro/Pro+)
+  - High-RAM: `high_mem=true` (available for CPU/T4/A100 only; `L4`, `G4`, `H100`, `V5E1`, `V6E1` have a single machine shape and automatically ignore `high_mem=true` to avoid Colab `/assign` rejections).
+  - **`A100` VRAM & CCU Note**: Colab randomly assigns either **40 GB** or **80 GB** `A100` (not selectable at request time, and CCU burn rates differ significantly); inspect `nvidia-smi` after allocation and report actual VRAM.
+  - **Background Daemons**: To leave a long-running server detached after a shell snippet exits, start it in its own session via `setsid`.
 - **Strict Free vs. Pro Rules**:
   - **Free accounts (e.g. `free_acc`)**: ideal for smoke-testing, dependency verification, single T4 jobs, and interruptible chunks. May reuse a warm named session briefly during interactive back-and-forth, **never** kill an active user-owned Free job unprompted.
   - **Pro accounts (e.g. `pro_acc`)**: **NEVER debug or keep a Pro GPU idle!** Validate code locally or smoke-test on Free T4 first ("Three-Stage Rocket"), batch workloads, **always default to `gpu="L4"` whenever using a `pro` account for GPU work (do NOT default Pro runs to `T4`, and require explicit user confirmation before allocating `A100`/`H100`/`G4`)**. Always tear down Pro runtimes immediately via `colab_stop_runtime(...)` once outputs are downloaded.
@@ -49,7 +51,7 @@ smart Pro-first routing/failover.
     1. **Read-only `ccu-info` preflight before `/assign`**: Inspect `eligibleGpus`, `assignmentsCount`, and `currentBalance` via `colab_get_usage` / `probe_account_eligibility` before hammering `/assign`; skip ineligible accounts cleanly instead of triggering long cooldowns.
     2. **Adopt-First (`assignmentsCount > 0` or Timeout/503)**: When `assignmentsCount > 0` or `/assign` fails with timeout/`502`/`503`/`504`, run `colab_list_runtimes(sync_remote=True)` / `adopt_runtime` **first** to reclaim already-created remote GPUs (prevents self-412 and orphan billed Pro VMs).
     3. **HTTP `403` vs `401` & Zombie `404` Self-Heal**: Treat transient `403` (`FORBIDDEN_TRANSIENT`) as a short ~180s session-clearing cooldown (never mark account dead like `401`); on `404` / `no longer active`, prune stale local session and rotate to a fresh `session_name` (`-e1`, `-e2`); on mid-run transport disconnect, probe existing warm session (`auto_create=False`) before acquiring a second card.
-    4. **Multi-Round Jittered Sniping**: Pass `snipe_rounds=4` to `colab_create_runtime` (or `ColabService.snipe_runtime`) to loop across eligible accounts with jittered backoff (`(4,6,9,12)`s Free T4 / `(15,25,45,75,90)`s Pro `L4`) without polluting `600s` lockouts between waves.
+    4. **Multi-Round Jittered Sniping & Long Queue Wait**: Pass `snipe_rounds=4` to `colab_create_runtime` (or `ColabService.snipe_runtime`) to loop across eligible accounts with jittered backoff (`(4,6,9,12)`s Free T4 / `(15,25,45,75,90)`s Pro `L4`) without polluting `600s` lockouts between waves; pass `wait_timeout_sec=1800` for zero-CCU ~60s low-frequency queue polling when waiting for scarce GPUs.
   - If runtime allocation hits `TOO_MANY_ASSIGNMENTS` (412) or `QUOTA_EXCEEDED` (429), it records a cooldown on that account and fails over to the next eligible account, returning `failover_history`.
 
 ### 4. Concurrent Multi-Account Execution (`colab_exec_multi`)

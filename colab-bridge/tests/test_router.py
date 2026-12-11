@@ -41,10 +41,17 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(acc, Accelerator.T4)
         self.assertEqual(shape, Shape.HIGH_RAM)
 
-        # L4 is high-mem-only so resolve_assign_shape omits shape=hm
-        label2, var2, acc2, shape2 = normalize_hardware(gpu="L4", high_mem=True)
-        self.assertEqual(label2, "L4")
-        self.assertIsNone(shape2)
+        # L4 / G4 / H100 are single-shape accelerators so shape=HIGH_RAM must never be sent
+        for single_gpu in ("L4", "G4", "H100"):
+            lbl_s, _, _, shp_s = normalize_hardware(gpu=single_gpu, high_mem=True)
+            self.assertEqual(lbl_s, single_gpu)
+            self.assertIn(shp_s, (None, Shape.STANDARD), f"{single_gpu} must not send Shape.HIGH_RAM")
+
+        # A100 and CPU still honor high_mem=True
+        _, _, _, shp_a100 = normalize_hardware(gpu="A100", high_mem=True)
+        self.assertEqual(shp_a100, Shape.HIGH_RAM)
+        _, _, _, shp_cpu = normalize_hardware(gpu=None, high_mem=True)
+        self.assertEqual(shp_cpu, Shape.HIGH_RAM)
 
     def test_normalize_hardware_accepts_none_cpu_null_aliases(self) -> None:
         for gpu_alias in ("NONE", "none", "CPU", "cpu", "null", "  None  "):
@@ -168,6 +175,21 @@ class RouterTests(unittest.TestCase):
             (datetime.fromisoformat(exp_403) - self.now).total_seconds(),
             180.0,
         )
+
+    def test_single_shape_accelerators_ignore_high_mem(self) -> None:
+        for gpu in ("G4", "H100", "L4"):
+            _, _, _, default_shape = normalize_hardware(gpu=gpu, high_mem=False)
+            _, _, _, hm_shape = normalize_hardware(gpu=gpu, high_mem=True)
+            self.assertEqual(hm_shape, default_shape, f"{gpu} should ignore high_mem=True")
+            self.assertNotEqual(hm_shape, Shape.HIGH_RAM)
+        for tpu in ("V5E1", "V6E1"):
+            _, _, _, default_shape = normalize_hardware(tpu=tpu, high_mem=False)
+            _, _, _, hm_shape = normalize_hardware(tpu=tpu, high_mem=True)
+            self.assertEqual(hm_shape, default_shape, f"{tpu} should ignore high_mem=True")
+            self.assertNotEqual(hm_shape, Shape.HIGH_RAM)
+        for gpu in ("T4", "A100", None):
+            _, _, _, hm_shape = normalize_hardware(gpu=gpu, high_mem=True)
+            self.assertEqual(hm_shape, Shape.HIGH_RAM)
 
 
 if __name__ == "__main__":

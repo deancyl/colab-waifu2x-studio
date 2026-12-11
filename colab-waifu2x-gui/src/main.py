@@ -123,7 +123,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         pro_max_runtime_sec=int(cfg.get("pro_max_runtime_sec") or 1800),
     )
 
-    api = FastAPI(title=APP_TITLE, version="1.0.0")
+    api = FastAPI(title=APP_TITLE, version="1.2.0")
     api.state.adapter = adapter
     api.state.job_mgr = job_mgr
     api.state.config = cfg
@@ -309,6 +309,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         max_out_edge: int = Form(default=8192),
         keep_free_warm: bool = Form(default=True),
         drive_backup: bool = Form(default=True),
+        wait_for_t4: bool = Form(default=False),
         custom_weight: Optional[UploadFile] = File(default=None),
     ):
         try:
@@ -360,6 +361,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
             "max_out_edge": max(0, int(max_out_edge)),
             "keep_free_warm": bool(keep_free_warm),
             "drive_backup": bool(drive_backup),
+            "wait_for_t4": bool(wait_for_t4),
         }
         try:
             job = job_mgr.create_and_start_job(

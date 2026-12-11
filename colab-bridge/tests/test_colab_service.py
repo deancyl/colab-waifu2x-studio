@@ -602,6 +602,37 @@ class ColabServiceTests(unittest.TestCase):
         finally:
             self.svc._client_factory = orig_factory
 
+    def test_create_runtime_wait_timeout_sec_polls_until_available(self) -> None:
+        from types import SimpleNamespace
+        from colab_cli.client import ColabRequestError
+
+        orig_factory = self.svc._client_factory
+        self.fake_state["assignments"]["free_acc"] = {}
+        attempts = {"n": 0}
+
+        class DelayedT4Client(FakeColabClient):
+            def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise ColabRequestError("503 Service Unavailable", None, SimpleNamespace(status_code=503))
+                return super().assign(notebook_hash, variant=variant, accelerator=accelerator, shape=shape)
+
+        self.svc._client_factory = lambda acc: DelayedT4Client(acc, self.fake_state)
+        try:
+            res = self.svc.create_runtime(
+                account="free_acc",
+                session_name="wait-t4-queue",
+                gpu="T4",
+                wait_timeout_sec=2,
+                wait_interval_sec=0.01,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["hardware"], "T4")
+            self.assertEqual(res["snipe_rounds_used"], 3)
+            self.assertGreaterEqual(res["waited_sec"], 0.0)
+        finally:
+            self.svc._client_factory = orig_factory
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -298,6 +298,9 @@
     const shardMode = $("selTileSharding") ? $("selTileSharding").value : "auto";
     const modelVal = ($("selModel").value || "").toLowerCase();
     const isSeed = modelVal.includes("seedvr2");
+    if ($("wrapWaitT4")) {
+      $("wrapWaitT4").hidden = !(devVal === "t4" || (isSeed && devVal !== "cpu"));
+    }
     const btn = $("btnStartJob");
 
     if (!nImgs || !nAcc) {
@@ -368,6 +371,7 @@
       fd.append("tile_sharding", $("selTileSharding") ? $("selTileSharding").value : "auto");
       fd.append("keep_free_warm", $("chkKeepWarm").checked ? "true" : "false");
       fd.append("drive_backup", $("chkDriveBackup").checked ? "true" : "false");
+      fd.append("wait_for_t4", $("chkWaitT4") && !$("wrapWaitT4").hidden && $("chkWaitT4").checked ? "true" : "false");
 
       const wFile = $("inpWeightFile").files && $("inpWeightFile").files[0];
       if (wFile) {
@@ -474,6 +478,7 @@
       waiting: "等待中",
       preparing_runtime: "准备运行时",
       racing_t4: "🏁 竞速申请 T4 GPU",
+      waiting_t4_queue: "⏳ 暂无空闲 T4，低频排队中 (0 CCU)",
       uploading: "上传图片/脚本",
       starting_worker: "启动云端推理",
       setup: "安装轻量依赖",

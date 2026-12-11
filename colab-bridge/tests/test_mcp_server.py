@@ -76,6 +76,23 @@ class McpServerTests(unittest.TestCase):
         err_serialized = str(err_res)
         self.assertIn("ACCOUNT_NOT_FOUND", err_serialized)
 
+    def test_doctor_checks_google_colab_cli_min_version(self) -> None:
+        from unittest.mock import patch
+        import main as cli_main
+
+        with patch.object(cli_main.importlib.metadata, "version", return_value="0.8.0"):
+            rep_old = cli_main.run_doctor(self.paths)
+        ver_check_old = next((c for c in rep_old["checks"] if c["name"] == "google_colab_cli_version"), None)
+        self.assertIsNotNone(ver_check_old)
+        self.assertFalse(ver_check_old["ok"])
+        self.assertIn("0.8.1", ver_check_old["detail"])
+
+        with patch.object(cli_main.importlib.metadata, "version", return_value="0.8.1"):
+            rep_new = cli_main.run_doctor(self.paths)
+        ver_check_new = next((c for c in rep_new["checks"] if c["name"] == "google_colab_cli_version"), None)
+        self.assertIsNotNone(ver_check_new)
+        self.assertTrue(ver_check_new["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

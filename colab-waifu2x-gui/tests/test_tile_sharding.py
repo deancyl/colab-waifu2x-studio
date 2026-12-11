@@ -985,6 +985,95 @@ class TestTileShardingAndApproachC(unittest.TestCase):
             finally:
                 mgr.shutdown()
 
+    def test_seedvr2_wait_for_t4_queue_retries_and_cancels_cleanly(self) -> None:
+        """SeedVR2 + wait_for_t4=True polls on 503 until T4 becomes free, and honors cancel immediately."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            fake_engine = tmp_p / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+            src_img = _make_gradient_image(400, 400, rgba=False)
+            buf = io.BytesIO()
+            src_img.save(buf, format="PNG")
+
+            # Case 1: Round 1 hits 503 -> enters waiting_t4_queue -> Round 2 succeeds on T4!
+            class _DelayedT4WinnerAdapter(_TileRaceFakeAdapter):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.t4_attempts: dict[str, int] = {}
+
+                def create_runtime(self, *, account, session_name, gpu=None, high_mem=False):
+                    if gpu == "T4":
+                        cnt = self.t4_attempts.get(account, 0) + 1
+                        self.t4_attempts[account] = cnt
+                        if account == "f2" and cnt >= 2:
+                            self.t4_winners.add("f2")
+                    return super().create_runtime(account=account, session_name=session_name, gpu=gpu, high_mem=high_mem)
+
+            ad1 = _DelayedT4WinnerAdapter(fake_engine, src_img, native_scale=4, t4_winners=set())
+            mgr1 = Waifu2xJobManager(adapter=ad1, jobs_dir=tmp_p / "jobs1", poll_interval_sec=0.05)  # type: ignore[arg-type]
+            try:
+                job1 = mgr1.create_and_start_job(
+                    uploaded_files=[("hero.png", buf.getvalue())],
+                    accounts=["f1", "f2"],
+                    account_tiers={"f1": "free", "f2": "free"},
+                    options={
+                        "model": "seedvr2_3b_q4",
+                        "device": "auto_t4",
+                        "wait_for_t4": True,
+                        "wait_t4_timeout_sec": 5.0,
+                        "wait_t4_interval_sec": 0.05,
+                    },
+                )
+                deadline = time.monotonic() + 10.0
+                final1 = None
+                while time.monotonic() < deadline:
+                    cur = mgr1.get_job(job1["job_id"])
+                    if cur and cur["state"] in {"done", "error", "resumable", "cancelled"}:
+                        final1 = cur
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(final1)
+                self.assertEqual(final1["state"], "done")
+                self.assertGreaterEqual(ad1.t4_attempts.get("f2", 0), 2)
+                self.assertEqual(final1["tile_progress"]["t4_winner"], "f2")
+            finally:
+                mgr1.shutdown()
+
+            # Case 2: Perpetual 503 with wait_for_t4=True aborts promptly on cancel_job()
+            ad2 = _TileRaceFakeAdapter(fake_engine, src_img, native_scale=4, t4_winners=set())
+            mgr2 = Waifu2xJobManager(adapter=ad2, jobs_dir=tmp_p / "jobs2", poll_interval_sec=0.05)  # type: ignore[arg-type]
+            try:
+                job2 = mgr2.create_and_start_job(
+                    uploaded_files=[("hero.png", buf.getvalue())],
+                    accounts=["f1", "f2"],
+                    account_tiers={"f1": "free", "f2": "free"},
+                    options={
+                        "model": "seedvr2_3b_q4",
+                        "device": "auto_t4",
+                        "wait_for_t4": True,
+                        "wait_t4_timeout_sec": 30.0,
+                        "wait_t4_interval_sec": 5.0,
+                    },
+                )
+                time.sleep(0.25)
+                t0 = time.monotonic()
+                mgr2.cancel_job(job2["job_id"])
+                deadline = time.monotonic() + 5.0
+                final2 = None
+                while time.monotonic() < deadline:
+                    cur = mgr2.get_job(job2["job_id"])
+                    if cur and cur["state"] in {"cancelled", "done", "error", "resumable"}:
+                        final2 = cur
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(final2)
+                self.assertIn(final2["state"], {"cancelled", "resumable"})
+                self.assertEqual(final2["shards"]["f1"]["state"], "cancelled")
+                self.assertEqual(final2["shards"]["f2"]["state"], "cancelled")
+                self.assertLess(time.monotonic() - t0, 3.0)
+            finally:
+                mgr2.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
