@@ -4,7 +4,7 @@
 
 **本地零显卡 / 零 PyTorch 的 Google Colab 多架构万能图像超分、人像精修与单步扩散全套方案**
 
-[![Release](https://img.shields.io/badge/Release-v1.3.1-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.3.1)
+[![Release](https://img.shields.io/badge/Release-v1.3.2-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.3.2)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/deancyl/colab-waifu2x-studio/blob/main/colab-bridge/examples/colab_waifu2x_studio.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d?style=flat-square)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776ab?style=flat-square)](https://www.python.org/)

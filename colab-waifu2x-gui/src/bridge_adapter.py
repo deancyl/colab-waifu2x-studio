@@ -175,32 +175,55 @@ class _PersistentBridgeWorkerPool:
         self.max_workers = max(1, int(max_workers))
         self.idle_ttl_sec = max(30.0, float(idle_ttl_sec))
         self._lock = threading.Lock()
+        self._sem = threading.Semaphore(self.max_workers)
         self._idle: List[_PersistentBridgeWorker] = []
         self._active: set[_PersistentBridgeWorker] = set()
         self._closed = False
 
     def _borrow(self) -> _PersistentBridgeWorker:
+        self._sem.acquire()
         now = time.monotonic()
-        with self._lock:
-            if self._closed:
-                raise BridgeAdapterError("Bridge worker pool is closed", code="POOL_CLOSED")
-            while self._idle:
-                w = self._idle.pop()
-                if w.is_alive() and (now - w.last_used) <= self.idle_ttl_sec:
-                    self._active.add(w)
-                    return w
-                w.close(graceful=True)
+        stale: List[_PersistentBridgeWorker] = []
+        try:
+            with self._lock:
+                if self._closed:
+                    raise BridgeAdapterError("Bridge worker pool is closed", code="POOL_CLOSED")
+                while self._idle:
+                    w = self._idle.pop()
+                    if w.is_alive() and (now - w.last_used) <= self.idle_ttl_sec:
+                        self._active.add(w)
+                        return w
+                    stale.append(w)
+            for s in stale:
+                s.close(graceful=True)
+            # Spawn outside self._lock so concurrent pool operations never stall on Popen
             w = _PersistentBridgeWorker(self.python_exe, self.worker_cli, self.bridge_dir)
-            self._active.add(w)
-            return w
+            with self._lock:
+                if self._closed:
+                    w.close(graceful=True)
+                    raise BridgeAdapterError("Bridge worker pool is closed", code="POOL_CLOSED")
+                self._active.add(w)
+                return w
+        except BaseException:
+            for s in stale:
+                with contextlib.suppress(Exception):
+                    s.close(graceful=True)
+            self._sem.release()
+            raise
 
     def _release(self, worker: _PersistentBridgeWorker, *, healthy: bool) -> None:
-        with self._lock:
-            self._active.discard(worker)
-            if (not healthy) or self._closed or (not worker.is_alive()) or len(self._idle) >= self.max_workers:
-                worker.close(graceful=healthy)
-            else:
-                self._idle.append(worker)
+        to_close: Optional[_PersistentBridgeWorker] = None
+        try:
+            with self._lock:
+                self._active.discard(worker)
+                if (not healthy) or self._closed or (not worker.is_alive()) or len(self._idle) >= self.max_workers:
+                    to_close = worker
+                else:
+                    self._idle.append(worker)
+            if to_close is not None:
+                to_close.close(graceful=healthy)
+        finally:
+            self._sem.release()
 
     def call(self, action: str, params: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
         retries = 1 if action in _IDEMPOTENT_ACTIONS else 0
@@ -233,7 +256,7 @@ class _PersistentBridgeWorkerPool:
 class ColabBridgeAdapter:
     """Calls colab-bridge safely through its isolated virtual environment."""
 
-    def __init__(self, bridge_dir: Path, *, persistent_worker: bool = True, max_workers: int = 4) -> None:
+    def __init__(self, bridge_dir: Path, *, max_workers: int = 4) -> None:
         self.bridge_dir = Path(bridge_dir).resolve()
         self.bridge_python = self.bridge_dir / ".venv" / "Scripts" / "python.exe"
         if not self.bridge_python.is_file():
@@ -242,7 +265,6 @@ class ColabBridgeAdapter:
                 self.bridge_python = alt
         self.worker_cli = Path(__file__).resolve().parent / "bridge_worker_cli.py"
         self.engine_script = self.bridge_dir / "examples" / "colab_waifu2x.py"
-        self._persistent_worker = bool(persistent_worker)
         self._max_workers = max(1, int(max_workers))
         self._pool_lock = threading.Lock()
         self._pool: Optional[_PersistentBridgeWorkerPool] = None
@@ -350,74 +372,13 @@ class ColabBridgeAdapter:
         if not self.worker_cli.is_file():
             raise BridgeAdapterError(f"bridge_worker_cli.py missing: {self.worker_cli}", code="WORKER_MISSING")
 
-        if self._persistent_worker:
-            parsed = self._get_pool().call(action, params or {}, timeout_sec=timeout_sec)
-            if isinstance(parsed, dict) and parsed.get("ok"):
-                return parsed.get("data")
-            raise BridgeAdapterError(
-                str(parsed.get("error") or f"RPC '{action}' failed"),
-                code=str(parsed.get("code") or "RPC_FAILED"),
-                details=parsed.get("details"),
-            )
-
-        env = os.environ.copy()
-        env["COLAB_BRIDGE_HOME"] = str(self.bridge_dir)
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUNBUFFERED"] = "1"
-
-        req_bytes = json.dumps({"action": action, "params": params or {}}, ensure_ascii=False).encode("utf-8")
-        try:
-            proc = subprocess.run(
-                [str(self.bridge_python), str(self.worker_cli)],
-                input=req_bytes,
-                capture_output=True,
-                env=env,
-                timeout=timeout_sec,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise BridgeAdapterError(
-                f"colab-bridge RPC '{action}' timed out after {timeout_sec:.0f}s",
-                code="RPC_TIMEOUT",
-            ) from exc
-
-        stdout_text = _safe_decode(proc.stdout).strip()
-        stderr_text = _safe_decode(proc.stderr).strip()
-
-        parsed: Optional[Dict[str, Any]] = None
-        if stdout_text:
-            # Find last JSON object in stdout in case a dependency printed notices
-            for line in reversed(stdout_text.splitlines()):
-                line_s = line.strip()
-                if line_s.startswith("{") and line_s.endswith("}"):
-                    try:
-                        cand = json.loads(line_s)
-                        if isinstance(cand, dict) and "ok" in cand:
-                            parsed = cand
-                            break
-                    except json.JSONDecodeError:
-                        pass
-            if parsed is None:
-                try:
-                    cand = json.loads(stdout_text)
-                    if isinstance(cand, dict):
-                        parsed = cand
-                except json.JSONDecodeError:
-                    parsed = None
-
+        parsed = self._get_pool().call(action, params or {}, timeout_sec=timeout_sec)
         if isinstance(parsed, dict) and parsed.get("ok"):
             return parsed.get("data")
-
-        if isinstance(parsed, dict) and not parsed.get("ok"):
-            raise BridgeAdapterError(
-                str(parsed.get("error") or stderr_text or f"RPC '{action}' failed"),
-                code=str(parsed.get("code") or "RPC_FAILED"),
-                details=parsed.get("details"),
-            )
-
         raise BridgeAdapterError(
-            stderr_text or stdout_text or f"colab-bridge RPC '{action}' exited with code {proc.returncode}",
-            code="RPC_PROCESS_ERROR",
+            str(parsed.get("error") or f"RPC '{action}' failed"),
+            code=str(parsed.get("code") or "RPC_FAILED"),
+            details=parsed.get("details"),
         )
 
     def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:

@@ -2,6 +2,31 @@
 
 All notable changes to **Colab Waifu2x Studio** are documented in this file.
 
+## [1.3.2] - 2026-12-18
+
+全面体验与稳定性大扫除：针对全仓代码做了一次深度体验与安全审计，修掉了 16 处容易在真实日常使用中踩坑的隐蔽问题（涵盖托盘退出真止费、多号抢卡唤醒、长任务日志防卡死、纯 Pro 首屏防撞墙、本地安全与进程池限流）。
+
+### 算力止费与多账号抢卡更靠谱
+- **托盘「退出程序（释放算力）」现在真的会释放云端算力**：之前点托盘退出只会停掉本地线程然后强退，云端还在跑的 Pro 实例或热实例容易忘关继续扣费；现在 `_on_exit_cleanup()` 会在 `job_mgr.shutdown()` 后显式调用 `job_mgr.stop_all_runtimes()` 统一释卡，同时不影响正常任务结束后 `keep_free_warm=True` 的热实例保留。
+- **多账号排队抢 T4 点「⚡ 立即重问」全员同步唤醒**：之前多个账号共用一个 `threading.Event`，第一个醒来的线程立刻 `clear()` 吞掉信号，其余账号继续干等 60 秒；现改为单调递增版本号 `_queue_retry_seq`，所有排队账号 0.2 秒内全员同时重问。
+- **断点续传不再撞车、不再残留旧状态**：点「🔄 续传」前现在会像新建任务一样走 `confirmJobConflicts()` 全局冲突二次确认并透传 `compute_mode`（后端 `POST /api/jobs/{job_id}/resume` 复用 `_validate_compute_mode_accounts()` 校验 Free/Pro 隔离）；同时 `resume_job()` 会清掉上次残留的 `_queue_cpu_fallback_events` 和 `_queue_retry_seq`，避免续传旧 T4 任务被强行切回 CPU。
+
+### 实时日志、账号模式与日常交互更顺滑
+- **超长任务日志超过 250 行不再卡死**：后端日志滑窗截断在 250 行，之前前端只比对 `logs.length` 导致满 250 行后永远跳过刷新；现由后端维护递增 `log_seq`，前端按差值精确增量追加并裁剪顶部旧 DOM，跑 500+ Tile 大图也能丝滑滚日志。
+- **切换「大白话日志 / 原始日志」不再把日志翻倍重复**：点击切换前先重置 `renderedLogJobId` 与 `renderedLogSeq`，确保清空容器后再按新模式重绘。
+- **只有 Pro 账号的用户首屏不再被卡死报错**：之前默认在免费模式下会隐形勾上第一个 Pro 账号，点开始直接撞后端 400；现严格按当前模式可见账号列表（`getVisibleAccounts()`）勾选和过滤，刷新账号也不再闪白屏，切换模式/勾选账号时自动重置 Drive 自检卡片状态。
+
+### 安全防护、Windows 64 位底盘与资源收敛
+- **历史列表补齐 XSS 转义**：`loadHistory()` 渲染 `model_url` / `model` 统一经过 `escapeHtml()`，避免异常模型链接触发本地 HTML/JS 注入。
+- **Google Drive「检测状态」真正只读、启用结果真校验**：`_resolve_drive_session_and_project()` 新增 `allow_enable` 开关，保证 `GET /api/drive/status` 绝不静默发 `POST :enable` 改云端配置；启用模式下显式检查异步操作 `done` 与 `error`，不再误报成功。
+- **64 位 Windows 托盘自愈窗口签名加固**：`tray_helper.py` 为 `user32.DefWindowProcW` 显式声明 64 位 `argtypes`/`restype`（`ctypes.c_ssize_t`），防止 64 位 `HWND`/`LPARAM` 触发 `ctypes` 溢出导致 `TaskbarCreated` 监听失效。
+- **常驻进程池真限流 + 防内存膨胀 + 清理死代码**：
+  - `_PersistentBridgeWorkerPool` 引入 `threading.Semaphore(max_workers)` 真正限制并发子进程数，并将 `Popen` 移出池锁避免并发卡顿；
+  - `POST /api/jobs` 对自定义权重文件改为 1 MB 分块读取并增加 `max_weight_mb`（默认 500 MB）HTTP 413 保护；
+  - `POST /api/system/shutdown` 退出前调用 `cleanup_runtime_files()` 清理 `app.pid` / `active_port.txt`；`Waifu2xJobManager._threads` 自动裁剪已结束线程引用；
+  - 删除永久隐藏的 `#btnSelectAll`、未读的 `state.formDirty` 及 `bridge_adapter.py` 中零调用的旧一次性 `subprocess.run` 分支（净减 ~75 行）。
+- **测试覆盖**：新增 4 条针对性回归单测，全量 `colab-waifu2x-gui` 单元测试提升至 **32 项全部通过**。
+
 ## [1.3.1] - 2026-12-18
 
 Windows desktop shell hardening aligned with `colab-studio-core` best practices.

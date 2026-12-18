@@ -585,6 +585,196 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
         self.assertIn("ensure_valid_stdio", src_main)
         self.assertIn("log_config=None", src_main)
 
+    def test_multi_account_retry_t4_now_wakes_all_and_resume_clears_stale_fallback(self) -> None:
+        import threading
+        from bridge_adapter import BridgeAdapterError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_engine = tmp_path / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+
+            attempts_lock = threading.Lock()
+            attempts: dict[str, int] = {"acc1": 0, "acc2": 0}
+            first_round_done = threading.Event()
+            second_round_both = threading.Event()
+
+            class _TwoAccQueueAdapter(_FakeAdapter):
+                def create_runtime(self, *, account, session_name, gpu=None, high_mem=False):
+                    if gpu == "T4":
+                        with attempts_lock:
+                            attempts[account] = attempts.get(account, 0) + 1
+                            if attempts["acc1"] >= 1 and attempts["acc2"] >= 1:
+                                first_round_done.set()
+                            if attempts["acc1"] >= 2 and attempts["acc2"] >= 2:
+                                second_round_both.set()
+                        raise BridgeAdapterError("Service Unavailable (503)", code="HTTP_503")
+                    return super().create_runtime(account=account, session_name=session_name, gpu=gpu, high_mem=high_mem)
+
+            adapter = _TwoAccQueueAdapter(fake_engine)
+            mgr = Waifu2xJobManager(adapter=adapter, jobs_dir=tmp_path / "jobs", poll_interval_sec=0.05)  # type: ignore[arg-type]
+            try:
+                img_buf = io.BytesIO()
+                Image.new("RGB", (32, 32), (10, 20, 30)).save(img_buf, format="PNG")
+                job = mgr.create_and_start_job(
+                    uploaded_files=[("a.png", img_buf.getvalue()), ("b.png", img_buf.getvalue())],
+                    accounts=["acc1", "acc2"],
+                    account_tiers={"acc1": "free", "acc2": "free"},
+                    options={
+                        "model": "realesr-animevideov3",
+                        "device": "t4",
+                        "wait_for_t4": True,
+                        "wait_t4_interval_sec": 30.0,
+                        "wait_t4_timeout_sec": 60.0,
+                        "drive_backup": False,
+                        "tile_sharding": "off",
+                    },
+                )
+                jid = job["job_id"]
+                self.assertTrue(first_round_done.wait(timeout=5.0), f"Initial T4 probes never ran: {attempts}")
+                time.sleep(0.25)
+                self.assertTrue(mgr.retry_t4_now(jid))
+                self.assertTrue(
+                    second_round_both.wait(timeout=4.0),
+                    f"retry_t4_now must wake ALL waiting accounts, got attempts={attempts}",
+                )
+                # Trigger fallback_cpu, cancel, then verify resume clears stale fallback event
+                self.assertTrue(mgr.fallback_job_to_cpu(jid))
+                mgr.cancel_job(jid)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur = mgr.get_job(jid)
+                    if cur and cur["state"] not in {"running", "queued", "cancelling"}:
+                        break
+                    time.sleep(0.05)
+                mgr.resume_job(jid, accounts=["acc1", "acc2"])
+                self.assertFalse(
+                    mgr._queue_cpu_fallback_events.get(jid, threading.Event()).is_set(),
+                    "resume_job must clear stale fallback_cpu event",
+                )
+            finally:
+                mgr.shutdown()
+
+    def test_log_sliding_window_increments_log_seq_past_250(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_engine = tmp_path / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+            mgr = Waifu2xJobManager(adapter=_FakeAdapter(fake_engine), jobs_dir=tmp_path / "jobs")  # type: ignore[arg-type]
+            try:
+                job: dict = {"job_id": "logseq_test", "logs": []}
+                for i in range(260):
+                    mgr._append_log_locked(job, f"line {i}")
+                self.assertEqual(len(job["logs"]), 250)
+                self.assertEqual(job.get("log_seq"), 260)
+            finally:
+                mgr.shutdown()
+
+    def test_tray_exit_releases_runtimes_shutdown_cleans_files_and_weight_size_guard(self) -> None:
+        import asyncio
+        import inspect
+        import main as gui_main
+        import tray_helper
+        from fastapi import HTTPException
+
+        src_tray_loop = inspect.getsource(gui_main.run_tray_main_loop)
+        self.assertIn("stop_all_runtimes", src_tray_loop)
+
+        src_app = inspect.getsource(gui_main.create_app)
+        self.assertIn("cleanup_runtime_files", src_app)
+
+        src_tray_helper = inspect.getsource(tray_helper._start_taskbar_created_watcher)
+        self.assertIn("DefWindowProcW.argtypes", src_tray_helper)
+        self.assertIn("DefWindowProcW.restype", src_tray_helper)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app = gui_main.create_app(
+                {"bridge_dir": str(ROOT.parent / "colab-bridge"), "jobs_dir": str(tmp_path / "jobs"), "max_weight_mb": 1}
+            )
+            routes = {(r.path, tuple(sorted(getattr(r, "methods", [])))): r.endpoint for r in app.routes if hasattr(r, "endpoint")}
+            create_ep = routes[("/api/jobs", ("POST",))]
+
+            class _SmallImg:
+                filename = "a.png"
+                async def read(self):
+                    b = io.BytesIO()
+                    Image.new("RGB", (8, 8), (1, 2, 3)).save(b, format="PNG")
+                    return b.getvalue()
+
+            class _BigWeight:
+                filename = "huge.safetensors"
+                def __init__(self):
+                    self._chunks = [b"x" * (600 * 1024), b"y" * (600 * 1024), b""]
+                async def read(self, size: int = -1):
+                    if size == -1:
+                        return b"".join(self._chunks)
+                    return self._chunks.pop(0) if self._chunks else b""
+
+            try:
+                with self.assertRaises(HTTPException) as ctx:
+                    asyncio.run(
+                        create_ep(
+                            files=[_SmallImg()],
+                            accounts_json=json.dumps(["free_acc"]),
+                            account_tiers_json=json.dumps({"free_acc": "free"}),
+                            compute_mode="",
+                            custom_weight=_BigWeight(),
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 413)
+            finally:
+                app.state.job_mgr.shutdown()
+                if hasattr(app.state.adapter, "close"):
+                    app.state.adapter.close()
+
+    def test_drive_status_is_read_only_and_enable_checks_operation_error(self) -> None:
+        import bridge_worker_cli as cli
+
+        class _FakeResp:
+            def __init__(self, ok: bool, status_code: int, payload: dict):
+                self.ok = ok
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload)
+            def json(self):
+                return self._payload
+
+        class _FakeSession:
+            def __init__(self):
+                self.posts: list[str] = []
+            def get(self, url, timeout=20):
+                if url.endswith("/v1/projects"):
+                    return _FakeResp(True, 200, {"projects": [{"projectId": "proj-1", "lifecycleState": "ACTIVE"}]})
+                if "services/drive.googleapis.com" in url:
+                    return _FakeResp(True, 200, {"state": "DISABLED"})
+                return _FakeResp(True, 200, {"done": True, "error": {"message": "Permission denied"}})
+            def post(self, url, json=None, timeout=20):
+                self.posts.append(url)
+                return _FakeResp(True, 200, {"name": "operations/1", "done": True, "error": {"message": "Permission denied"}})
+
+        class _FakeAuth:
+            def __init__(self, sess):
+                self._sess = sess
+            def get_credentials(self, account):
+                return type("Creds", (), {"token": "tok"})()
+            def get_authorized_session(self, account):
+                return self._sess
+
+        sess1 = _FakeSession()
+        svc1 = type("Svc", (), {"auth_manager": _FakeAuth(sess1)})()
+        _s, _c, qproj, reason = cli._resolve_drive_session_and_project(svc1, "acc1", allow_create=False, allow_enable=False)
+        self.assertEqual(qproj, "")
+        self.assertEqual(reason, "DRIVE_API_NOT_ENABLED")
+        self.assertEqual(sess1.posts, [], "Read-only drive status check must not POST :enable")
+
+        sess2 = _FakeSession()
+        svc2 = type("Svc", (), {"auth_manager": _FakeAuth(sess2)})()
+        _s, _c, qproj2, reason2 = cli._resolve_drive_session_and_project(svc2, "acc1", allow_create=True, allow_enable=True)
+        self.assertEqual(qproj2, "")
+        self.assertEqual(reason2, "DRIVE_API_ENABLE_FAILED")
+        self.assertEqual(len(sess2.posts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

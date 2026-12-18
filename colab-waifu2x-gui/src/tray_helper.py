@@ -35,7 +35,10 @@ def _start_taskbar_created_watcher(icon: Any, stop_event: threading.Event) -> No
                     time.sleep(0.15)
                     icon.visible = True
 
-            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+            LRESULT = ctypes.c_ssize_t
+            user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.DefWindowProcW.restype = LRESULT
+            WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
             def _wndproc(hwnd, msg, wparam, lparam):
                 if msg == wm_taskbar or (msg == WM_POWERBROADCAST and wparam == PBT_APMRESUMEAUTOMATIC):

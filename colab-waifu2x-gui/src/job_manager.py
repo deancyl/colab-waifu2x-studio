@@ -179,7 +179,7 @@ class Waifu2xJobManager:
         self._lock = threading.RLock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
-        self._queue_retry_events: Dict[str, threading.Event] = {}
+        self._queue_retry_seq: Dict[str, int] = {}
         self._queue_cpu_fallback_events: Dict[str, threading.Event] = {}
         self._stop_all = threading.Event()
         self._threads: List[threading.Thread] = []
@@ -274,19 +274,20 @@ class Waifu2xJobManager:
                 return True
             return False
 
-    def _get_queue_events(self, job_id: str) -> Tuple[threading.Event, threading.Event]:
+    def _get_retry_seq(self, job_id: str) -> int:
         with self._lock:
-            retry_ev = self._queue_retry_events.setdefault(job_id, threading.Event())
-            fb_ev = self._queue_cpu_fallback_events.setdefault(job_id, threading.Event())
-            return retry_ev, fb_ev
+            return int(self._queue_retry_seq.get(job_id, 0))
+
+    def _get_fallback_event(self, job_id: str) -> threading.Event:
+        with self._lock:
+            return self._queue_cpu_fallback_events.setdefault(job_id, threading.Event())
 
     def retry_t4_now(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None or job.get("state") not in {"queued", "running"}:
                 return False
-            retry_ev = self._queue_retry_events.setdefault(job_id, threading.Event())
-            retry_ev.set()
+            self._queue_retry_seq[job_id] = int(self._queue_retry_seq.get(job_id, 0)) + 1
             self._append_log_locked(job, "⚡ 收到立即重问指令，正在唤醒排队节点发起新一轮 T4 探测...")
             self._save_job(job)
             return True
@@ -355,6 +356,7 @@ class Waifu2xJobManager:
         ts = time.strftime("%H:%M:%S")
         logs = job.setdefault("logs", [])
         logs.append(f"[{ts}] {message}")
+        job["log_seq"] = int(job.get("log_seq") or 0) + 1
         if len(logs) > 250:
             del logs[:-250]
 
@@ -698,6 +700,7 @@ class Waifu2xJobManager:
                 daemon=True,
             )
         with self._lock:
+            self._threads = [t for t in self._threads if t.is_alive()]
             self._threads.append(worker)
         worker.start()
         return self.get_job(job_id) or job
@@ -734,6 +737,8 @@ class Waifu2xJobManager:
             self._append_log_locked(job, f"开始 L1+L2 断点续传：优先接管云端存活任务与 Google Drive 成品，剩余图将派发给 ({', '.join(target_accounts)})。")
             cancel_ev = threading.Event()
             self._cancel_events[job_id] = cancel_ev
+            self._queue_cpu_fallback_events.pop(job_id, None)
+            self._queue_retry_seq.pop(job_id, None)
             self._save_job(job)
 
         worker = threading.Thread(
@@ -743,6 +748,7 @@ class Waifu2xJobManager:
             daemon=True,
         )
         with self._lock:
+            self._threads = [t for t in self._threads if t.is_alive()]
             self._threads.append(worker)
         worker.start()
         return self.get_job(job_id) or job
@@ -1550,7 +1556,8 @@ class Waifu2xJobManager:
                             and ((not allow_cpu_fallback) or (is_seedvr2_model and not is_pro))
                         )
                         if can_queue_t4 and time.monotonic() < wait_deadline:
-                            retry_ev, fb_ev = self._get_queue_events(job_id)
+                            fb_ev = self._get_fallback_event(job_id)
+                            seen_retry_seq = self._get_retry_seq(job_id)
                             if fb_ev.is_set() and (not is_seedvr2_model):
                                 _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切换纯 CPU 优化模式...")
                                 gpu_arg = None
@@ -1578,8 +1585,7 @@ class Waifu2xJobManager:
                                 if fb_ev.is_set() and (not is_seedvr2_model):
                                     switched_cpu = True
                                     break
-                                if retry_ev.is_set():
-                                    retry_ev.clear()
+                                if self._get_retry_seq(job_id) > seen_retry_seq:
                                     break
                                 cancel_ev.wait(min(0.2, max(0.01, slice_end - time.monotonic())))
                             if switched_cpu:
@@ -2343,7 +2349,8 @@ class Waifu2xJobManager:
                                     _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (T4降级·拆块)")
                                     break
                                 if wait_for_t4 and (not is_auth_err) and time.monotonic() < wait_deadline:
-                                    retry_ev, fb_ev = self._get_queue_events(job_id)
+                                    fb_ev = self._get_fallback_event(job_id)
+                                    seen_retry_seq = self._get_retry_seq(job_id)
                                     if fb_ev.is_set() and (not race_only):
                                         _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切入多账号纯 CPU 动态 Tile 任务池...")
                                         gpu_arg = None
@@ -2373,8 +2380,7 @@ class Waifu2xJobManager:
                                         if fb_ev.is_set() and (not race_only):
                                             switched_cpu = True
                                             break
-                                        if retry_ev.is_set():
-                                            retry_ev.clear()
+                                        if self._get_retry_seq(job_id) > seen_retry_seq:
                                             break
                                         cancel_ev.wait(min(0.2, max(0.01, slice_end - time.monotonic())))
                                     if switched_cpu:

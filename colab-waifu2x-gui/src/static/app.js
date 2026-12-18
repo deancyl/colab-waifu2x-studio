@@ -6,11 +6,10 @@
     selectedAccounts: new Set(),
     computeMode: "free", // "free" | "pro" (hard isolation)
     activePreset: "general_4x",
-    formDirty: false,
     logHumanMode: true,
     logAutoScroll: true,
     renderedLogJobId: null,
-    renderedLogCount: 0,
+    renderedLogSeq: 0,
     driveUrls: { tos: "", enable: "" },
     models: [],
     archProfiles: {},
@@ -127,11 +126,10 @@
       .join("");
   }
 
-  function applyScenarioPreset(presetKey, { markDirty = true } = {}) {
+  function applyScenarioPreset(presetKey) {
     const p = SCENARIO_PRESETS[presetKey];
     if (!p) return;
     state.activePreset = presetKey;
-    if (markDirty) state.formDirty = true;
     document.querySelectorAll(".preset-card").forEach((el) => {
       el.classList.toggle("active", el.dataset.preset === presetKey);
     });
@@ -164,27 +162,39 @@
     const container = $("jobLogs");
     if (!container) return;
     const logs = Array.isArray(job.logs) ? job.logs : [];
+    const curSeq = job.log_seq != null ? Number(job.log_seq) : logs.length;
     const sameJob = state.renderedLogJobId === job.job_id;
-    if (!sameJob || logs.length < state.renderedLogCount) {
-      container.replaceChildren();
-      state.renderedLogJobId = job.job_id;
-      state.renderedLogCount = 0;
+    let resetAll = !sameJob || curSeq < state.renderedLogSeq;
+    let delta = resetAll ? logs.length : curSeq - state.renderedLogSeq;
+
+    if (!resetAll && delta === 0) return;
+    if (!resetAll && delta >= logs.length) {
+      resetAll = true;
+      delta = logs.length;
     }
-    if (logs.length === state.renderedLogCount) return;
 
     const sel = window.getSelection ? window.getSelection() : null;
     const hasSelectionInLogs = Boolean(sel && !sel.isCollapsed && container.contains(sel.anchorNode));
     const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 36;
 
+    if (resetAll) {
+      container.replaceChildren();
+      state.renderedLogJobId = job.job_id;
+    }
+
+    const startIdx = Math.max(0, logs.length - delta);
     const frag = document.createDocumentFragment();
-    for (let i = state.renderedLogCount; i < logs.length; i++) {
+    for (let i = startIdx; i < logs.length; i++) {
       const div = document.createElement("div");
       div.className = "log-line";
       div.textContent = translateLogLineHuman(logs[i]);
       frag.appendChild(div);
     }
     container.appendChild(frag);
-    state.renderedLogCount = logs.length;
+    while (container.childElementCount > 250) {
+      container.removeChild(container.firstElementChild);
+    }
+    state.renderedLogSeq = curSeq;
 
     if (state.logAutoScroll && !hasSelectionInLogs && nearBottom) {
       container.scrollTop = container.scrollHeight;
@@ -265,7 +275,7 @@
           `</optgroup>`
         )
         .join("");
-      applyScenarioPreset(state.activePreset || "general_4x", { markDirty: false });
+      applyScenarioPreset(state.activePreset || "general_4x");
     } catch (e) {
       sel.innerHTML = `<option value="realesr-animevideov3">realesr-animevideov3</option>`;
       $("modelDesc").textContent = `加载模型清单失败: ${e.message}`;
@@ -306,24 +316,32 @@
     }
   }
 
+  function resetDriveStatusHint() {
+    state.driveUrls = { tos: "", enable: "" };
+    if ($("driveStatusText")) {
+      $("driveStatusText").textContent = "点击「检测状态」核验当前主账号是否已同意 Google Cloud 条款并启用 Drive API。";
+    }
+    if ($("driveActionRow")) $("driveActionRow").hidden = true;
+    if ($("btnDriveOpenTos")) $("btnDriveOpenTos").hidden = true;
+    if ($("btnDriveOpenApi")) $("btnDriveOpenApi").hidden = true;
+  }
+
   // ---------- Accounts ----------
   async function loadAccounts(refresh = false) {
     const box = $("accountsList");
-    box.innerHTML = `<div class="empty-tip">${refresh ? "正在从 Google Colab 同步实时额度与运行时..." : "正在读取已登录账号..."}</div>`;
+    if (state.accounts.length === 0) {
+      box.innerHTML = `<div class="empty-tip">${refresh ? "正在从 Google Colab 同步实时额度与运行时..." : "正在读取已登录账号..."}</div>`;
+    }
     try {
       const data = await apiJson(`/api/accounts?refresh=${refresh ? "true" : "false"}`);
       state.accounts = data.accounts || [];
-      if (state.selectedAccounts.size === 0) {
-        // Default select the first Free account (zero CCU cost), or first available account
-        const freeAcc = state.accounts.find((a) => a.tier === "free");
-        if (freeAcc) state.selectedAccounts.add(freeAcc.account);
-        else if (state.accounts[0]) state.selectedAccounts.add(state.accounts[0].account);
-      } else {
-        // Prune removed accounts
-        const validNames = new Set(state.accounts.map((a) => a.account));
-        for (const n of Array.from(state.selectedAccounts)) {
-          if (!validNames.has(n)) state.selectedAccounts.delete(n);
-        }
+      const visible = getVisibleAccounts();
+      const allowedNames = new Set(visible.map((a) => a.account));
+      for (const n of Array.from(state.selectedAccounts)) {
+        if (!allowedNames.has(n)) state.selectedAccounts.delete(n);
+      }
+      if (state.selectedAccounts.size === 0 && visible.length > 0) {
+        state.selectedAccounts.add(visible[0].account);
       }
       renderAccounts();
       updateRunSummary();
@@ -355,6 +373,7 @@
       if (first) state.selectedAccounts.add(first.account);
     }
     renderAccounts();
+    resetDriveStatusHint();
     updateRunSummary();
   }
 
@@ -409,6 +428,7 @@
         if (cb.checked) state.selectedAccounts.add(acc.account);
         else state.selectedAccounts.delete(acc.account);
         card.classList.toggle("selected", cb.checked);
+        resetDriveStatusHint();
         updateRunSummary();
       });
 
@@ -566,31 +586,33 @@
   }
 
   // ---------- Start / Poll Job ----------
+  async function confirmJobConflicts(selected) {
+    try {
+      const conf = await apiJson(`/api/jobs/conflicts/check?accounts=${encodeURIComponent(selected.join(","))}`);
+      if (!conf.has_active) return true;
+      const overlap = conf.overlapping_accounts || [];
+      if (overlap.length) {
+        return await showConfirmModal(
+          "检测到进行中任务且账号重叠",
+          `账号 [${overlap.join(", ")}] 正在运行其他任务，强行并发容易触发 Colab 412 冲突。确定仍要继续提交吗？`,
+          "仍然继续"
+        );
+      }
+      return await showConfirmModal(
+        "检测到后台有进行中任务",
+        `当前已有 ${conf.active_jobs.length} 个任务在运行，但所选账号完全不重叠，可安全并行运行。是否并行启动新任务？`,
+        "并行启动"
+      );
+    } catch (_) {
+      return true;
+    }
+  }
+
   async function startJob() {
     if (!state.queuedFiles.length || !state.selectedAccounts.size) return;
 
     const selected = Array.from(state.selectedAccounts);
-    try {
-      const conf = await apiJson(`/api/jobs/conflicts/check?accounts=${encodeURIComponent(selected.join(","))}`);
-      if (conf.has_active) {
-        const overlap = conf.overlapping_accounts || [];
-        if (overlap.length) {
-          const ok = await showConfirmModal(
-            "检测到进行中任务且账号重叠",
-            `账号 [${overlap.join(", ")}] 正在运行其他任务，强行并发容易触发 Colab 412 冲突。确定仍要继续提交吗？`,
-            "仍然继续"
-          );
-          if (!ok) return;
-        } else {
-          const ok = await showConfirmModal(
-            "检测到后台有进行中任务",
-            `当前已有 ${conf.active_jobs.length} 个任务在运行，但所选账号完全不重叠，可安全并行运行。是否并行启动新任务？`,
-            "并行启动"
-          );
-          if (!ok) return;
-        }
-      }
-    } catch (_) {}
+    if (!(await confirmJobConflicts(selected))) return;
 
     const btn = $("btnStartJob");
     btn.disabled = true;
@@ -1205,6 +1227,7 @@
   // ---------- Resume & History & System ----------
   async function resumeJob(jobId) {
     const selected = Array.from(state.selectedAccounts);
+    if (!(await confirmJobConflicts(selected))) return;
     const tiers = {};
     for (const acc of state.accounts) {
       if (state.selectedAccounts.has(acc.account)) {
@@ -1218,6 +1241,7 @@
         body: JSON.stringify({
           accounts: selected.length ? selected : undefined,
           account_tiers: tiers,
+          compute_mode: selected.length ? state.computeMode : undefined,
         }),
       });
       $("resumeBanner").hidden = true;
@@ -1261,7 +1285,7 @@
           <div>
             <div style="font-weight:700;font-size:13px;">${escapeHtml(j.job_id)}</div>
             <div class="muted" style="margin:0;">
-              ${escapeHtml(j.created_at)} · ${(j.options && (j.options.model_url || j.options.model)) || ""} ·
+              ${escapeHtml(j.created_at)} · ${escapeHtml((j.options && (j.options.model_url || j.options.model)) || "")} ·
               ${j.completed_items}/${j.total_items} 张 · 账号: ${escapeHtml((j.accounts || []).join(", "))}
             </div>
           </div>
@@ -1600,7 +1624,6 @@
   // ---------- Init ----------
   function init() {
     $("selModel").addEventListener("change", () => {
-      state.formDirty = true;
       state.activePreset = null;
       document.querySelectorAll(".preset-card").forEach((el) => el.classList.remove("active"));
       renderPresetBadges(null);
@@ -1608,11 +1631,9 @@
       updateRunSummary();
     });
     $("selDevice").addEventListener("change", () => {
-      state.formDirty = true;
       updateRunSummary();
     });
     $("selFaceRestore").addEventListener("change", () => {
-      state.formDirty = true;
       const v = $("selFaceRestore").value;
       $("faceFidelityWrap").hidden = v === "none";
     });
@@ -1621,7 +1642,6 @@
     });
     if ($("selTileSharding")) {
       $("selTileSharding").addEventListener("change", () => {
-        state.formDirty = true;
         updateRunSummary();
       });
     }
@@ -1688,7 +1708,8 @@
       $("btnToggleHumanLog").addEventListener("click", () => {
         state.logHumanMode = !state.logHumanMode;
         $("btnToggleHumanLog").textContent = state.logHumanMode ? "💬 大白话日志" : "🛠️ 原始日志";
-        state.renderedLogCount = 0;
+        state.renderedLogJobId = null;
+        state.renderedLogSeq = 0;
         if (state.activeJob) renderJobLogs(state.activeJob);
       });
     }
@@ -1728,12 +1749,7 @@
         state.selectedAccounts.add(a.account);
       }
       renderAccounts();
-      updateRunSummary();
-    });
-    $("btnSelectAll").addEventListener("click", () => {
-      state.selectedAccounts.clear();
-      for (const a of state.accounts) state.selectedAccounts.add(a.account);
-      renderAccounts();
+      resetDriveStatusHint();
       updateRunSummary();
     });
 

@@ -74,6 +74,7 @@ def _resolve_drive_session_and_project(
     preferred_project: str = "",
     *,
     allow_create: bool = False,
+    allow_enable: bool = False,
 ) -> tuple:
     """Return (session, creds, quota_project_id, fail_reason) with drive.googleapis.com enabled."""
     creds = svc.auth_manager.get_credentials(account)
@@ -104,18 +105,26 @@ def _resolve_drive_session_and_project(
     if check.ok and check.json().get("state") == "ENABLED":
         return session, creds, project_id, ""
 
+    if not allow_enable:
+        return session, creds, "", "DRIVE_API_NOT_ENABLED"
+
     en = session.post(f"{svc_url}:enable", json={}, timeout=20)
     if en.status_code in (200, 201, 202):
-        op = en.json()
+        op = en.json() if en.text else {}
         op_name = op.get("name")
         if op_name and not op.get("done"):
             deadline = time.monotonic() + 25.0
             while time.monotonic() < deadline:
                 time.sleep(1.5)
                 pol = session.get(f"https://serviceusage.googleapis.com/v1/{op_name}", timeout=15)
-                if pol.ok and pol.json().get("done"):
-                    break
-        return session, creds, project_id, ""
+                if pol.ok:
+                    op = pol.json()
+                    if op.get("done"):
+                        break
+        if isinstance(op.get("error"), dict):
+            return session, creds, "", "DRIVE_API_ENABLE_FAILED"
+        if op.get("done") or not op_name:
+            return session, creds, project_id, ""
     return session, creds, "", "DRIVE_API_ENABLE_FAILED"
 
 
@@ -163,7 +172,7 @@ def _drive_ensure_folder(session: Any, quota_project: str, name: str, parent_id:
 
 def _drive_prepare_job_folder(svc: Any, account: str, job_id: str, preferred_project: str = "") -> Dict[str, Any]:
     session, creds, quota_project, fail_reason = _resolve_drive_session_and_project(
-        svc, account, preferred_project, allow_create=True
+        svc, account, preferred_project, allow_create=True, allow_enable=True
     )
     if not quota_project:
         if fail_reason == "GCP_TOS_REQUIRED":
@@ -298,7 +307,7 @@ def _drive_check_status(svc: Any, *, account: str, preferred_project: str = "", 
     enable_url = "https://console.cloud.google.com/apis/library/drive.googleapis.com"
     try:
         _sess, _creds, qproj, reason = _resolve_drive_session_and_project(
-            svc, account, preferred_project, allow_create=allow_enable
+            svc, account, preferred_project, allow_create=allow_enable, allow_enable=allow_enable
         )
     except Exception as exc:
         msg = str(exc)

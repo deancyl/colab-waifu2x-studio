@@ -98,6 +98,7 @@ def load_config() -> Dict[str, Any]:
         "pro_max_runtime_sec": 1800,
         "poll_interval_sec": 3.5,
         "max_upload_mb": 200,
+        "max_weight_mb": 500,
     }
     loaded = safe_read_json(CONFIG_FILE)
     if isinstance(loaded, dict):
@@ -132,7 +133,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         pro_max_runtime_sec=int(cfg.get("pro_max_runtime_sec") or 1800),
     )
 
-    api = FastAPI(title=APP_TITLE, version="1.3.1")
+    api = FastAPI(title=APP_TITLE, version="1.3.2")
     api.state.adapter = adapter
     api.state.job_mgr = job_mgr
     api.state.config = cfg
@@ -155,7 +156,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
             "ok": True,
             "app": APP_ID,
             "title": APP_TITLE,
-            "version": "1.3.1",
+            "version": "1.3.2",
             "pid": os.getpid(),
             "port": RUNTIME_STATE["port"],
             "bridge": ad.health_check(),
@@ -345,11 +346,48 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         sel = [a.strip() for a in accounts.split(",") if a.strip()]
         return {"ok": True, **api.state.job_mgr.get_active_conflict_info(sel)}
 
+    def _validate_compute_mode_accounts(
+        compute_mode: str,
+        accounts: List[Any],
+        tiers: Dict[str, Any],
+    ) -> None:
+        mode_clean = (compute_mode or "").strip().lower()
+        if mode_clean not in {"free", "pro"}:
+            return
+        auth_tiers = {str(k): str(v).lower() for k, v in tiers.items()}
+        try:
+            acc_list = api.state.adapter.list_accounts(refresh_usage=False).get("accounts") or []
+            for item in acc_list:
+                if isinstance(item, dict):
+                    an = str(item.get("account") or item.get("name") or "")
+                    at = str(item.get("effective_tier") or item.get("tier") or "free").lower()
+                    if an:
+                        auth_tiers[an] = at
+        except Exception:
+            pass
+        if mode_clean == "free":
+            bad = [a for a in accounts if auth_tiers.get(str(a), "free") != "free"]
+            if bad:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"免费模式严禁混入付费 Pro 账号（防止误扣 CCU）：{', '.join(bad)}。如需使用 Pro 请先切换至「Pro 付费模式」。",
+                )
+        elif mode_clean == "pro":
+            bad = [a for a in accounts if auth_tiers.get(str(a), "free") != "pro"]
+            if bad:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Pro 付费模式仅允许勾选 Pro 账号：{', '.join(bad)}。",
+                )
+
     @api.post("/api/jobs/{job_id}/resume")
     def api_resume_job(job_id: str, payload: Optional[Dict[str, Any]] = None):
         body = payload if isinstance(payload, dict) else {}
         accounts = body.get("accounts")
         tiers = body.get("account_tiers")
+        compute_mode = str(body.get("compute_mode") or "").strip()
+        if compute_mode and isinstance(accounts, list) and accounts:
+            _validate_compute_mode_accounts(compute_mode, accounts, tiers if isinstance(tiers, dict) else {})
         try:
             job = job_mgr.resume_job(
                 job_id,
@@ -399,34 +437,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         except Exception:
             tiers = {}
 
-        mode_clean = (compute_mode or "").strip().lower()
-        if mode_clean in {"free", "pro"}:
-            # Resolve authoritative tiers from bridge when available, falling back to submitted tiers
-            auth_tiers = {str(k): str(v).lower() for k, v in tiers.items()}
-            try:
-                acc_list = api.state.adapter.list_accounts(refresh_usage=False).get("accounts") or []
-                for item in acc_list:
-                    if isinstance(item, dict):
-                        an = str(item.get("account") or item.get("name") or "")
-                        at = str(item.get("effective_tier") or item.get("tier") or "free").lower()
-                        if an:
-                            auth_tiers[an] = at
-            except Exception:
-                pass
-            if mode_clean == "free":
-                bad = [a for a in accounts if auth_tiers.get(str(a), "free") != "free"]
-                if bad:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"免费模式严禁混入付费 Pro 账号（防止误扣 CCU）：{', '.join(bad)}。如需使用 Pro 请先切换至「Pro 付费模式」。",
-                    )
-            elif mode_clean == "pro":
-                bad = [a for a in accounts if auth_tiers.get(str(a), "free") != "pro"]
-                if bad:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Pro 付费模式仅允许勾选 Pro 账号：{', '.join(bad)}。",
-                    )
+        _validate_compute_mode_accounts(compute_mode, accounts, tiers)
 
         max_bytes = int(cfg.get("max_upload_mb", 200)) * 1024 * 1024
         uploaded: List[tuple] = []
@@ -440,9 +451,20 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
 
         weight_tuple = None
         if custom_weight is not None and custom_weight.filename:
-            w_bytes = await custom_weight.read()
-            if w_bytes:
-                weight_tuple = (custom_weight.filename, w_bytes)
+            max_weight_mb = int(cfg.get("max_weight_mb", 500))
+            max_weight_bytes = max_weight_mb * 1024 * 1024
+            chunks: List[bytes] = []
+            weight_total = 0
+            while True:
+                chunk = await custom_weight.read(1024 * 1024)
+                if not chunk:
+                    break
+                weight_total += len(chunk)
+                if weight_total > max_weight_bytes:
+                    raise HTTPException(status_code=413, detail=f"自定义权重文件超过大小限制 ({max_weight_mb} MB)")
+                chunks.append(chunk)
+            if chunks:
+                weight_tuple = (custom_weight.filename, b"".join(chunks))
 
         options = {
             "model": model.strip(),
@@ -525,6 +547,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         if hasattr(api.state.adapter, "close"):
             with contextlib.suppress(Exception):
                 api.state.adapter.close()
+        cleanup_runtime_files()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()
         return {"ok": True}
 
@@ -779,6 +802,8 @@ def run_tray_main_loop(
 
     def _on_exit_cleanup() -> None:
         job_mgr.shutdown()
+        with contextlib.suppress(Exception):
+            job_mgr.stop_all_runtimes()
         if adapter is not None and hasattr(adapter, "close"):
             with contextlib.suppress(Exception):
                 adapter.close()
