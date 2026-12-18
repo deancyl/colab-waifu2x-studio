@@ -152,21 +152,22 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
     def test_real_bridge_adapter_and_logged_in_accounts(self) -> None:
         bridge_dir = ROOT.parent / "colab-bridge"
         adapter = ColabBridgeAdapter(bridge_dir)
+        health = adapter.health_check()
+        self.assertTrue(health["ok"], f"Bridge unhealthy: {health}")
+
         catalog, aliases = adapter.load_model_catalog()
         self.assertGreaterEqual(len(catalog), 10)
         self.assertIn("realesr-animevideov3", catalog)
         self.assertEqual(aliases["waifu2x"], "realesr-animevideov3")
 
-        health = adapter.health_check()
-        if not health["bridge_python_exists"]:
-            self.skipTest("colab-bridge .venv not initialized yet in fresh clone; run setup.ps1 to test live IPC")
-        self.assertTrue(health["ok"], f"Bridge unhealthy: {health}")
         acc_res = adapter.list_accounts(refresh_usage=False)
         self.assertTrue(acc_res.get("ok"))
+        self.assertGreaterEqual(len(acc_res.get("accounts", [])), 1)
 
     def test_bridge_worker_cli_matches_real_colab_service_signatures(self) -> None:
-        """Verify every keyword arg passed in bridge_worker_cli.py exists in real ColabService/AuthManager AST."""
+        """Verify every keyword arg passed in bridge_worker_cli.py exists in real ColabService/AuthManager."""
         import ast
+        import subprocess
 
         worker_src = (SRC_DIR / "bridge_worker_cli.py").read_text(encoding="utf-8")
         tree = ast.parse(worker_src)
@@ -180,19 +181,26 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
                 }:
                     calls.setdefault(attr, set()).update(kw.arg for kw in node.keywords if kw.arg)
 
-        bridge_src = ROOT.parent / "colab-bridge" / "src"
-        real_sigs: dict[str, set[str]] = {}
-        for py_name, cls_name in (("colab_service.py", "ColabService"), ("auth_manager.py", "AuthManager")):
-            mod_tree = ast.parse((bridge_src / py_name).read_text(encoding="utf-8-sig"))
-            for item in mod_tree.body:
-                if isinstance(item, ast.ClassDef) and item.name == cls_name:
-                    for fn in item.body:
-                        if isinstance(fn, ast.FunctionDef):
-                            args = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
-                            real_sigs[fn.name] = args
-
+        bridge_dir = ROOT.parent / "colab-bridge"
+        bridge_py = bridge_dir / ".venv" / "Scripts" / "python.exe"
+        probe_code = "\n".join(
+            [
+                "import inspect, json, sys",
+                f"sys.path.insert(0, {str(bridge_dir / 'src')!r})",
+                "from colab_service import ColabService",
+                "from auth_manager import AuthManager",
+                "out = {}",
+                "for n in ('list_accounts','sync_and_list_runtimes','create_runtime','stop_runtime','upload_file','download_file','exec_code','exec_file'):",
+                "    out[n] = list(inspect.signature(getattr(ColabService, n)).parameters.keys())",
+                "for n in ('start_login','finish_login'):",
+                "    out[n] = list(inspect.signature(getattr(AuthManager, n)).parameters.keys())",
+                "print(json.dumps(out))",
+            ]
+        )
+        proc = subprocess.run([str(bridge_py), "-c", probe_code], capture_output=True, check=True)
+        real_sigs = json.loads(proc.stdout.decode("utf-8"))
         for method, used_kwargs in calls.items():
-            allowed = real_sigs[method]
+            allowed = set(real_sigs[method])
             unexpected = used_kwargs - allowed
             self.assertEqual(unexpected, set(), f"{method} passed unexpected kwargs: {unexpected}")
 
@@ -411,6 +419,121 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
                 self.assertEqual(adapter.created, [])
             finally:
                 mgr.shutdown()
+
+    def test_persistent_bridge_worker_pool_reuses_pid_and_closes_cleanly(self) -> None:
+        bridge_dir = ROOT.parent / "colab-bridge"
+        adapter = ColabBridgeAdapter(bridge_dir)
+        if not adapter.health_check().get("ok"):
+            self.skipTest("colab-bridge .venv not present")
+        try:
+            p1 = adapter._call("__ping__", {}, timeout_sec=30.0)
+            p2 = adapter._call("__ping__", {}, timeout_sec=30.0)
+            self.assertIsInstance(p1, dict)
+            self.assertIsInstance(p2, dict)
+            self.assertEqual(p1["pid"], p2["pid"], "Persistent worker pool must reuse PID across calls")
+            cli_info = adapter.detect_colab_cli_version()
+            self.assertIn("version", cli_info)
+            self.assertIn("outdated", cli_info)
+        finally:
+            adapter.close()
+
+    def test_v130_api_routes_free_pro_isolation_and_conflict_guard(self) -> None:
+        import asyncio
+        import main as gui_main
+        from fastapi import HTTPException
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_engine = tmp_path / "colab_waifu2x.py"
+            fake_engine.write_text(
+                "MODEL_CATALOG = {'realesr-animevideov3': {'scale': 4, 'arch_group': 'fast_conv', 'desc': 'fast'}}\n"
+                "MODEL_ALIASES = {'waifu2x': 'realesr-animevideov3'}\n"
+                "ARCH_PROFILES = {}\n"
+                "FACE_RESTORE_MODELS = {}\n",
+                encoding="utf-8",
+            )
+            app = gui_main.create_app({"bridge_dir": str(ROOT.parent / "colab-bridge"), "jobs_dir": str(tmp_path / "jobs")})
+            orig_adapter = app.state.adapter
+
+            class _RouteMockAdapter(_FakeAdapter):
+                def __init__(self, eng: Path):
+                    super().__init__(eng)
+                    self.removed: list[str] = []
+
+                def health_check(self):
+                    return {"ok": True, "bridge_dir": str(tmp_path)}
+
+                def detect_colab_cli_version(self):
+                    return {"version": "0.8.1", "outdated": False, "min_version": "0.8.1"}
+
+                def list_accounts(self, refresh_usage=False):
+                    return {
+                        "ok": True,
+                        "accounts": [
+                            {"account": "free_acc", "effective_tier": "free", "email": "f@example.com"},
+                            {"account": "pro_acc", "effective_tier": "pro", "email": "p@example.com", "ccu_balance": 100.0},
+                        ],
+                    }
+
+                def remove_account(self, account: str):
+                    self.removed.append(account)
+                    return {"ok": True, "account": account, "removed": True}
+
+                def drive_check_status(self, *, account: str, quota_project: str = ""):
+                    return {"ok": True, "available": False, "needs_tos": True, "tos_url": "https://console.cloud.google.com/"}
+
+                def drive_auto_enable(self, *, account: str, quota_project: str = ""):
+                    return {"ok": True, "available": True, "quota_project": "proj-1"}
+
+                def close(self):
+                    pass
+
+            mock_ad = _RouteMockAdapter(fake_engine)
+            app.state.adapter = mock_ad
+            app.state.job_mgr.adapter = mock_ad
+            routes = {(r.path, tuple(sorted(getattr(r, "methods", [])))) : r.endpoint for r in app.routes if hasattr(r, "endpoint")}
+            try:
+                h = routes[("/api/health", ("GET",))]()
+                self.assertTrue(h["ok"])
+                self.assertEqual(h["colab_cli_version"], "0.8.1")
+                self.assertFalse(h["colab_cli_outdated"])
+
+                drv = routes[("/api/drive/status", ("GET",))](account="free_acc", quota_project="")
+                self.assertTrue(drv["needs_tos"])
+                drv_en = routes[("/api/drive/enable", ("POST",))]({"account": "free_acc"})
+                self.assertTrue(drv_en["available"])
+
+                rem = routes[("/api/accounts/{account}", ("DELETE",))](account="free_acc")
+                self.assertTrue(rem["removed"])
+                self.assertEqual(mock_ad.removed, ["free_acc"])
+
+                stop_all = routes[("/api/runtimes/stop-all", ("POST",))]()
+                self.assertTrue(stop_all["ok"])
+
+                # Free mode must reject Pro account selection!
+                class _FakeUpload:
+                    filename = "a.png"
+                    async def read(self):
+                        b = io.BytesIO()
+                        Image.new("RGB", (16, 16), (10, 20, 30)).save(b, format="PNG")
+                        return b.getvalue()
+
+                create_ep = routes[("/api/jobs", ("POST",))]
+                with self.assertRaises(HTTPException) as ctx:
+                    asyncio.run(
+                        create_ep(
+                            files=[_FakeUpload()],
+                            accounts_json=json.dumps(["pro_acc"]),
+                            account_tiers_json=json.dumps({"pro_acc": "pro"}),
+                            compute_mode="free",
+                            custom_weight=None,
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+            finally:
+                app.state.job_mgr.shutdown()
+                if hasattr(orig_adapter, "close"):
+                    orig_adapter.close()
 
 
 if __name__ == "__main__":

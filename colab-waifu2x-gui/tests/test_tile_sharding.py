@@ -1074,6 +1074,53 @@ class TestTileShardingAndApproachC(unittest.TestCase):
             finally:
                 mgr2.shutdown()
 
+    def test_waiting_t4_queue_instant_fallback_to_cpu_and_retry_now(self) -> None:
+        """During wait_for_t4 queue, fallback_job_to_cpu() must immediately switch to CPU tile sharding."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            fake_engine = tmp_p / "colab_waifu2x.py"
+            fake_engine.write_text("# engine\n", encoding="utf-8")
+            src_img = _make_gradient_image(400, 400, rgba=False)
+            buf = io.BytesIO()
+            src_img.save(buf, format="PNG")
+
+            ad = _TileRaceFakeAdapter(fake_engine, src_img, native_scale=2, tile_size=192, t4_winners=set())
+            mgr = Waifu2xJobManager(adapter=ad, jobs_dir=tmp_p / "jobs_fb", poll_interval_sec=0.05)  # type: ignore[arg-type]
+            try:
+                job = mgr.create_and_start_job(
+                    uploaded_files=[("hero.png", buf.getvalue())],
+                    accounts=["f1", "f2"],
+                    account_tiers={"f1": "free", "f2": "free"},
+                    options={
+                        "model": "SwinIR-M_x4_GAN",
+                        "device": "t4",
+                        "tile_size": "192",
+                        "wait_for_t4": True,
+                        "wait_t4_timeout_sec": 30.0,
+                        "wait_t4_interval_sec": 10.0,
+                    },
+                )
+                time.sleep(0.25)
+                # Trigger retry_t4_now first, then fallback_job_to_cpu
+                self.assertTrue(mgr.retry_t4_now(job["job_id"]))
+                time.sleep(0.15)
+                t0 = time.monotonic()
+                self.assertTrue(mgr.fallback_job_to_cpu(job["job_id"]))
+
+                deadline = time.monotonic() + 10.0
+                final_job = None
+                while time.monotonic() < deadline:
+                    cur = mgr.get_job(job["job_id"])
+                    if cur and cur["state"] in {"done", "error", "resumable", "cancelled"}:
+                        final_job = cur
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["state"], "done", f"Expected CPU fallback to complete: {final_job}")
+                self.assertLess(time.monotonic() - t0, 8.0)
+            finally:
+                mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

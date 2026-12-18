@@ -123,7 +123,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         pro_max_runtime_sec=int(cfg.get("pro_max_runtime_sec") or 1800),
     )
 
-    api = FastAPI(title=APP_TITLE, version="1.2.1")
+    api = FastAPI(title=APP_TITLE, version="1.3.0")
     api.state.adapter = adapter
     api.state.job_mgr = job_mgr
     api.state.config = cfg
@@ -140,13 +140,18 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
 
     @api.get("/api/health")
     def api_health():
+        ad = api.state.adapter
+        cli_info = ad.detect_colab_cli_version() if hasattr(ad, "detect_colab_cli_version") else {}
         return {
             "ok": True,
             "app": APP_ID,
             "title": APP_TITLE,
+            "version": "1.3.0",
             "pid": os.getpid(),
             "port": RUNTIME_STATE["port"],
-            "bridge": adapter.health_check(),
+            "bridge": ad.health_check(),
+            "colab_cli_version": cli_info.get("version", "unknown"),
+            "colab_cli_outdated": bool(cli_info.get("outdated", False)),
         }
 
     @api.get("/api/models")
@@ -240,6 +245,45 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @api.delete("/api/accounts/{account}")
+    def api_remove_account(account: str):
+        acc = (account or "").strip()
+        if not acc:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        conflict = api.state.job_mgr.get_active_conflict_info([acc])
+        if acc in (conflict.get("overlapping_accounts") or []):
+            raise HTTPException(status_code=409, detail=f"账号 {acc} 正在执行任务，请先取消或等待完成后再解绑。")
+        try:
+            res = api.state.adapter.remove_account(acc)
+            return {"ok": True, "account": acc, "removed": True, "data": res}
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.get("/api/drive/status")
+    def api_drive_status(account: str = Query(...), quota_project: str = Query(default="")):
+        acc = (account or "").strip()
+        if not acc:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            return api.state.adapter.drive_check_status(account=acc, quota_project=quota_project)
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @api.post("/api/drive/enable")
+    def api_drive_enable(payload: Dict[str, Any]):
+        acc = str(payload.get("account") or "").strip()
+        qproj = str(payload.get("quota_project") or "").strip()
+        if not acc:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            return api.state.adapter.drive_auto_enable(account=acc, quota_project=qproj)
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @api.post("/api/runtimes/stop-all")
+    def api_stop_all_runtimes():
+        return api.state.job_mgr.stop_all_runtimes()
+
     @api.post("/api/runtimes/stop")
     def api_stop_runtime(payload: Dict[str, Any]):
         account = str(payload.get("account") or "").strip()
@@ -270,8 +314,27 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
 
     @api.post("/api/jobs/{job_id}/cancel")
     def api_cancel_job(job_id: str):
-        ok = job_mgr.cancel_job(job_id)
+        ok = api.state.job_mgr.cancel_job(job_id)
         return {"ok": ok}
+
+    @api.post("/api/jobs/{job_id}/retry-now")
+    def api_retry_job_t4_now(job_id: str):
+        ok = api.state.job_mgr.retry_t4_now(job_id)
+        if not ok:
+            raise HTTPException(status_code=400, detail="当前任务未处于可重问的运行/排队状态")
+        return {"ok": True}
+
+    @api.post("/api/jobs/{job_id}/fallback-cpu")
+    def api_fallback_job_to_cpu(job_id: str):
+        ok = api.state.job_mgr.fallback_job_to_cpu(job_id)
+        if not ok:
+            raise HTTPException(status_code=400, detail="当前任务不支持立即切 CPU（可能为 SeedVR2 或已结束）")
+        return {"ok": True}
+
+    @api.get("/api/jobs/conflicts/check")
+    def api_check_job_conflicts(accounts: str = Query(default="")):
+        sel = [a.strip() for a in accounts.split(",") if a.strip()]
+        return {"ok": True, **api.state.job_mgr.get_active_conflict_info(sel)}
 
     @api.post("/api/jobs/{job_id}/resume")
     def api_resume_job(job_id: str, payload: Optional[Dict[str, Any]] = None):
@@ -310,6 +373,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         keep_free_warm: bool = Form(default=True),
         drive_backup: bool = Form(default=True),
         wait_for_t4: bool = Form(default=False),
+        compute_mode: str = Form(default=""),
         custom_weight: Optional[UploadFile] = File(default=None),
     ):
         try:
@@ -325,6 +389,35 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
                 tiers = {}
         except Exception:
             tiers = {}
+
+        mode_clean = (compute_mode or "").strip().lower()
+        if mode_clean in {"free", "pro"}:
+            # Resolve authoritative tiers from bridge when available, falling back to submitted tiers
+            auth_tiers = {str(k): str(v).lower() for k, v in tiers.items()}
+            try:
+                acc_list = api.state.adapter.list_accounts(refresh_usage=False).get("accounts") or []
+                for item in acc_list:
+                    if isinstance(item, dict):
+                        an = str(item.get("account") or item.get("name") or "")
+                        at = str(item.get("effective_tier") or item.get("tier") or "free").lower()
+                        if an:
+                            auth_tiers[an] = at
+            except Exception:
+                pass
+            if mode_clean == "free":
+                bad = [a for a in accounts if auth_tiers.get(str(a), "free") != "free"]
+                if bad:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"免费模式严禁混入付费 Pro 账号（防止误扣 CCU）：{', '.join(bad)}。如需使用 Pro 请先切换至「Pro 付费模式」。",
+                    )
+            elif mode_clean == "pro":
+                bad = [a for a in accounts if auth_tiers.get(str(a), "free") != "pro"]
+                if bad:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Pro 付费模式仅允许勾选 Pro 账号：{', '.join(bad)}。",
+                    )
 
         max_bytes = int(cfg.get("max_upload_mb", 200)) * 1024 * 1024
         uploaded: List[tuple] = []
@@ -419,7 +512,10 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
     @api.post("/api/system/shutdown")
     def api_shutdown():
         RUNTIME_STATE["stop_event"].set()
-        job_mgr.shutdown()
+        api.state.job_mgr.shutdown()
+        if hasattr(api.state.adapter, "close"):
+            with contextlib.suppress(Exception):
+                api.state.adapter.close()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()
         return {"ok": True}
 
@@ -658,49 +754,34 @@ def cleanup_runtime_files() -> None:
                 p.unlink()
 
 
-def run_tray_main_loop(url: str, stop_event: threading.Event, job_mgr: Waifu2xJobManager) -> None:
+def run_tray_main_loop(
+    url: str,
+    stop_event: threading.Event,
+    job_mgr: Waifu2xJobManager,
+    adapter: Optional[ColabBridgeAdapter] = None,
+) -> None:
     try:
-        import pystray
-        from PIL import Image, ImageDraw
+        from .tray_helper import run_tray_main_loop as _run_tray
+    except (ImportError, ValueError):
+        from tray_helper import run_tray_main_loop as _run_tray  # type: ignore
 
-        img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
-        draw = ImageDraw.Draw(img)
-        draw.rounded_rectangle((6, 6, 58, 58), radius=14, fill=(37, 99, 235, 255))
-        draw.polygon([(20, 44), (32, 18), (44, 44)], fill=(255, 255, 255, 255))
-        draw.ellipse((28, 30, 36, 38), fill=(56, 189, 248, 255))
-
-        def on_open(_icon, _item):
-            threading.Thread(target=launch_edge_app, args=(url,), daemon=True).start()
-
-        def on_open_jobs(_icon, _item):
-            if os.name == "nt":
-                subprocess.Popen(["explorer.exe", str(job_mgr.jobs_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        def on_exit(icon, _item):
-            stop_event.set()
-            job_mgr.shutdown()
-            cleanup_runtime_files()
-            icon.stop()
-            os._exit(0)
-
-        menu = pystray.Menu(
-            pystray.MenuItem("打开 Colab Waifu2x Studio", on_open, default=True),
-            pystray.MenuItem("打开输出目录", on_open_jobs),
-            pystray.MenuItem("退出程序", on_exit),
-        )
-        icon = pystray.Icon("ColabWaifu2xStudio", img, "Colab Waifu2x Studio (纯CPU云端超分)", menu)
-
-        def _watch():
-            stop_event.wait()
+    def _on_exit_cleanup() -> None:
+        job_mgr.shutdown()
+        if adapter is not None and hasattr(adapter, "close"):
             with contextlib.suppress(Exception):
-                icon.stop()
+                adapter.close()
+        cleanup_runtime_files()
+        os._exit(0)
 
-        threading.Thread(target=_watch, daemon=True).start()
-        icon.run()
-    except Exception as exc:
-        log_line(f"系统托盘不可用 ({exc})，转入后台常驻循环。")
-        while not stop_event.is_set():
-            time.sleep(0.5)
+    _run_tray(
+        url=url,
+        stop_event=stop_event,
+        jobs_dir=job_mgr.jobs_dir,
+        on_open_gui=lambda u: threading.Thread(target=launch_edge_app, args=(u,), daemon=True).start(),
+        on_release_all_runtimes=job_mgr.stop_all_runtimes,
+        on_exit_cleanup=_on_exit_cleanup,
+        log_fn=log_line,
+    )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -746,12 +827,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             while not stop_event.is_set():
                 time.sleep(0.4)
         else:
-            run_tray_main_loop(app_url, stop_event, app.state.job_mgr)
+            run_tray_main_loop(app_url, stop_event, app.state.job_mgr, app.state.adapter)
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
         app.state.job_mgr.shutdown()
+        if hasattr(app.state.adapter, "close"):
+            with contextlib.suppress(Exception):
+                app.state.adapter.close()
         cleanup_runtime_files()
         log_line(f"{APP_TITLE} 已优雅退出")
 

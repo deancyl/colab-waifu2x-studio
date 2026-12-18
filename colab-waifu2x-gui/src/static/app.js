@@ -4,6 +4,14 @@
   const state = {
     accounts: [],
     selectedAccounts: new Set(),
+    computeMode: "free", // "free" | "pro" (hard isolation)
+    activePreset: "general_4x",
+    formDirty: false,
+    logHumanMode: true,
+    logAutoScroll: true,
+    renderedLogJobId: null,
+    renderedLogCount: 0,
+    driveUrls: { tos: "", enable: "" },
     models: [],
     archProfiles: {},
     queuedFiles: [], // { id, file, url, width, height }
@@ -26,6 +34,162 @@
     oauthFlowId: null,
     cropCtx: null,
   };
+
+  const SCENARIO_PRESETS = {
+    general_4x: {
+      model: "4xNomosWebPhoto_RealPLKSR",
+      device: "auto_t4",
+      scale: "",
+      face_restore: "none",
+      denoise: false,
+      badges: [
+        { text: "✨ 默认均衡推荐", cls: "pill-ok" },
+        { text: "CPU / T4 均流畅", cls: "pill-info" },
+        { text: "原生 4x 细节自然", cls: "pill-muted" },
+      ],
+    },
+    anime_fast: {
+      model: "realesr-animevideov3",
+      device: "auto_t4",
+      scale: "",
+      face_restore: "none",
+      denoise: false,
+      badges: [
+        { text: "⚡ 秒级极速", cls: "pill-ok" },
+        { text: "动漫/插画线条锐利", cls: "pill-info" },
+        { text: "免费 CPU 也飞快", cls: "pill-muted" },
+      ],
+    },
+    portrait_fix: {
+      model: "4x-UltraSharp",
+      device: "auto_t4",
+      scale: "",
+      face_restore: "gfpgan",
+      denoise: false,
+      badges: [
+        { text: "👤 零 basicsr 人像精修", cls: "pill-ok" },
+        { text: "YuNet 5点对齐", cls: "pill-info" },
+        { text: "老照片/人像清晰", cls: "pill-muted" },
+      ],
+    },
+    blur_seedvr2: {
+      model: "seedvr2_3b_q4",
+      device: "auto_t4",
+      scale: "",
+      face_restore: "none",
+      denoise: false,
+      badges: [
+        { text: "🧠 单步扩散脑补", cls: "pill-info" },
+        { text: "⚠️ 需 T4 GPU（不走免费 CPU）", cls: "pill-warn" },
+        { text: "建议先裁剪主体", cls: "pill-muted" },
+      ],
+    },
+  };
+
+  function showConfirmModal(title, body, okText = "确认继续") {
+    return new Promise((resolve) => {
+      const dlg = $("confirmDialog");
+      if (!dlg || typeof dlg.showModal !== "function") {
+        resolve(window.confirm(`${title}\n\n${body}`));
+        return;
+      }
+      $("confirmTitle").textContent = title;
+      $("confirmBody").textContent = body;
+      $("btnConfirmOk").textContent = okText;
+      const cleanup = (ans) => {
+        $("btnConfirmCancel").onclick = null;
+        $("btnConfirmOk").onclick = null;
+        dlg.oncancel = null;
+        if (dlg.open) dlg.close();
+        resolve(ans);
+      };
+      $("btnConfirmCancel").onclick = () => cleanup(false);
+      $("btnConfirmOk").onclick = () => cleanup(true);
+      dlg.oncancel = (e) => {
+        e.preventDefault();
+        cleanup(false);
+      };
+      dlg.showModal();
+      $("btnConfirmCancel").focus();
+    });
+  }
+
+  function renderPresetBadges(presetKey) {
+    const box = $("presetBadges");
+    if (!box) return;
+    const p = SCENARIO_PRESETS[presetKey];
+    if (!p) {
+      box.innerHTML = `<span class="pill pill-muted">⚙️ 已手动选择进阶模型</span>`;
+      return;
+    }
+    box.innerHTML = p.badges
+      .map((b) => `<span class="pill ${b.cls}">${escapeHtml(b.text)}</span>`)
+      .join("");
+  }
+
+  function applyScenarioPreset(presetKey, { markDirty = true } = {}) {
+    const p = SCENARIO_PRESETS[presetKey];
+    if (!p) return;
+    state.activePreset = presetKey;
+    if (markDirty) state.formDirty = true;
+    document.querySelectorAll(".preset-card").forEach((el) => {
+      el.classList.toggle("active", el.dataset.preset === presetKey);
+    });
+    const selModel = $("selModel");
+    if (selModel && Array.from(selModel.options).some((o) => o.value === p.model)) {
+      selModel.value = p.model;
+    }
+    if ($("selDevice")) $("selDevice").value = p.device;
+    if ($("selScale")) $("selScale").value = p.scale;
+    if ($("selFaceRestore")) {
+      $("selFaceRestore").value = p.face_restore;
+      if ($("faceFidelityWrap")) $("faceFidelityWrap").hidden = p.face_restore === "none";
+    }
+    if ($("chkDenoise")) $("chkDenoise").checked = Boolean(p.denoise);
+    renderPresetBadges(presetKey);
+    updateModelDesc();
+    updateRunSummary();
+  }
+
+  function translateLogLineHuman(line) {
+    let s = String(line || "");
+    if (!state.logHumanMode) return s;
+    if (s.includes("503") || s.includes("HTTP_503")) return s.replace(/HTTP_503|Service Unavailable \(503\)/gi, "Colab 免费 GPU 暂时满载");
+    if (s.includes("RemoteDisconnected") || s.includes("ProxyError")) return `${s}（提示：本地代理闪断，系统会自动重建连接重试）`;
+    if (s.includes("Connection was lost")) return `${s}（提示：云端连接短暂抖动，系统会自动重连续跑）`;
+    return s;
+  }
+
+  function renderJobLogs(job) {
+    const container = $("jobLogs");
+    if (!container) return;
+    const logs = Array.isArray(job.logs) ? job.logs : [];
+    const sameJob = state.renderedLogJobId === job.job_id;
+    if (!sameJob || logs.length < state.renderedLogCount) {
+      container.replaceChildren();
+      state.renderedLogJobId = job.job_id;
+      state.renderedLogCount = 0;
+    }
+    if (logs.length === state.renderedLogCount) return;
+
+    const sel = window.getSelection ? window.getSelection() : null;
+    const hasSelectionInLogs = Boolean(sel && !sel.isCollapsed && container.contains(sel.anchorNode));
+    const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 36;
+
+    const frag = document.createDocumentFragment();
+    for (let i = state.renderedLogCount; i < logs.length; i++) {
+      const div = document.createElement("div");
+      div.className = "log-line";
+      div.textContent = translateLogLineHuman(logs[i]);
+      frag.appendChild(div);
+    }
+    container.appendChild(frag);
+    state.renderedLogCount = logs.length;
+
+    if (state.logAutoScroll && !hasSelectionInLogs && nearBottom) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -64,6 +228,15 @@
         pill.className = "pill pill-warn";
         pill.textContent = "colab-bridge 未就绪";
       }
+      const cliBanner = $("cliUpgradeBanner");
+      if (cliBanner) {
+        if (h.colab_cli_outdated) {
+          if ($("cliVerText")) $("cliVerText").textContent = `google-colab-cli ${h.colab_cli_version || ""}`;
+          cliBanner.hidden = false;
+        } else {
+          cliBanner.hidden = true;
+        }
+      }
     } catch (e) {
       pill.className = "pill pill-err";
       pill.textContent = "服务连接异常";
@@ -92,7 +265,7 @@
           `</optgroup>`
         )
         .join("");
-      updateModelDesc();
+      applyScenarioPreset(state.activePreset || "general_4x", { markDirty: false });
     } catch (e) {
       sel.innerHTML = `<option value="realesr-animevideov3">realesr-animevideov3</option>`;
       $("modelDesc").textContent = `加载模型清单失败: ${e.message}`;
@@ -159,14 +332,45 @@
     }
   }
 
+  function getVisibleAccounts() {
+    return state.accounts.filter((a) => (state.computeMode === "pro" ? a.tier === "pro" : a.tier === "free"));
+  }
+
+  function setComputeMode(mode) {
+    state.computeMode = mode === "pro" ? "pro" : "free";
+    if ($("tabModeFree")) $("tabModeFree").classList.toggle("active", state.computeMode === "free");
+    if ($("tabModePro")) $("tabModePro").classList.toggle("active", state.computeMode === "pro");
+    if ($("accountModeHint")) {
+      $("accountModeHint").textContent =
+        state.computeMode === "free"
+          ? "免费模式仅展示并允许勾选 Free 账号（零 CCU 消耗），杜绝误扣 Pro 额度；勾选 2 个以上自动多号并发加速。"
+          : "⚡ Pro 付费模式：仅展示 Pro 账号，任务完成立即销毁止费。注意 A100 可能随机分配 40GB/80GB（消耗速率不同）。";
+    }
+    const allowed = new Set(getVisibleAccounts().map((a) => a.account));
+    for (const name of Array.from(state.selectedAccounts)) {
+      if (!allowed.has(name)) state.selectedAccounts.delete(name);
+    }
+    if (state.selectedAccounts.size === 0) {
+      const first = getVisibleAccounts()[0];
+      if (first) state.selectedAccounts.add(first.account);
+    }
+    renderAccounts();
+    updateRunSummary();
+  }
+
   function renderAccounts() {
     const box = $("accountsList");
     if (!state.accounts.length) {
       box.innerHTML = `<div class="empty-tip">尚未绑定任何 Google Colab 账号，请点击右上角「+ 绑定新账号」。</div>`;
       return;
     }
+    const visible = getVisibleAccounts();
+    if (!visible.length) {
+      box.innerHTML = `<div class="empty-tip">当前「${state.computeMode === "pro" ? "Pro 付费" : "免费"}模式」下暂无账号，可切换上方模式标签或点「+ 绑定新账号」。</div>`;
+      return;
+    }
     box.innerHTML = "";
-    for (const acc of state.accounts) {
+    for (const acc of visible) {
       const checked = state.selectedAccounts.has(acc.account);
       const isFree = acc.tier === "free";
       const rts = acc.active_runtimes || [];
@@ -181,6 +385,9 @@
         : rts.length
           ? `<span class="pill pill-muted">${rts.length} 个运行时</span>`
           : "";
+      const elig = Array.isArray(acc.eligible_gpus) && acc.eligible_gpus.length
+        ? `<span class="pill pill-muted">可申: ${escapeHtml(acc.eligible_gpus.slice(0, 3).join("/"))}</span>`
+        : "";
 
       card.innerHTML = `
         <label class="account-left">
@@ -188,10 +395,13 @@
           <div>
             <div class="account-name">${escapeHtml(acc.account)}</div>
             <div class="muted" style="margin:0;">${escapeHtml(acc.email || acc.label || "")}</div>
-            <div class="account-meta">${tierBadge}${warmBadge}</div>
+            <div class="account-meta">${tierBadge}${warmBadge}${elig}</div>
           </div>
         </label>
-        ${rts.length ? `<button class="btn btn-ghost btn-sm btn-stop-rt" type="button">释放</button>` : ""}
+        <div class="account-actions">
+          ${rts.length ? `<button class="btn btn-ghost btn-sm btn-stop-rt" type="button">释放</button>` : ""}
+          <button class="btn btn-ghost btn-sm btn-unbind-acc" type="button" title="从本机移除该账号凭据">解绑</button>
+        </div>
       `;
 
       const cb = card.querySelector('input[type="checkbox"]');
@@ -218,6 +428,27 @@
             alert(`释放运行时失败: ${e.message}`);
             stopBtn.disabled = false;
             stopBtn.textContent = "释放";
+          }
+        });
+      }
+
+      const unbindBtn = card.querySelector(".btn-unbind-acc");
+      if (unbindBtn) {
+        unbindBtn.addEventListener("click", async () => {
+          const ok = await showConfirmModal(
+            "确认解绑账号",
+            `确定要从本机移除 Colab 账号「${acc.account}」的 OAuth 凭据吗？（不会删除 Google 账号本身，随时可重新绑定）`,
+            "确认解绑"
+          );
+          if (!ok) return;
+          unbindBtn.disabled = true;
+          try {
+            await apiJson(`/api/accounts/${encodeURIComponent(acc.account)}`, { method: "DELETE" });
+            state.selectedAccounts.delete(acc.account);
+            await loadAccounts(false);
+          } catch (e) {
+            alert(`解绑账号失败: ${e.message}`);
+            unbindBtn.disabled = false;
           }
         });
       }
@@ -338,6 +569,29 @@
   async function startJob() {
     if (!state.queuedFiles.length || !state.selectedAccounts.size) return;
 
+    const selected = Array.from(state.selectedAccounts);
+    try {
+      const conf = await apiJson(`/api/jobs/conflicts/check?accounts=${encodeURIComponent(selected.join(","))}`);
+      if (conf.has_active) {
+        const overlap = conf.overlapping_accounts || [];
+        if (overlap.length) {
+          const ok = await showConfirmModal(
+            "检测到进行中任务且账号重叠",
+            `账号 [${overlap.join(", ")}] 正在运行其他任务，强行并发容易触发 Colab 412 冲突。确定仍要继续提交吗？`,
+            "仍然继续"
+          );
+          if (!ok) return;
+        } else {
+          const ok = await showConfirmModal(
+            "检测到后台有进行中任务",
+            `当前已有 ${conf.active_jobs.length} 个任务在运行，但所选账号完全不重叠，可安全并行运行。是否并行启动新任务？`,
+            "并行启动"
+          );
+          if (!ok) return;
+        }
+      }
+    } catch (_) {}
+
     const btn = $("btnStartJob");
     btn.disabled = true;
     btn.textContent = "正在提交...";
@@ -347,7 +601,6 @@
       for (const it of state.queuedFiles) {
         fd.append("files", it.file, it.file.name);
       }
-      const selected = Array.from(state.selectedAccounts);
       const tiers = {};
       for (const acc of state.accounts) {
         if (state.selectedAccounts.has(acc.account)) {
@@ -356,6 +609,7 @@
       }
       fd.append("accounts_json", JSON.stringify(selected));
       fd.append("account_tiers_json", JSON.stringify(tiers));
+      fd.append("compute_mode", state.computeMode);
       fd.append("model", $("selModel").value);
       fd.append("model_url", $("inpModelUrl").value.trim());
       fd.append("device", $("selDevice").value);
@@ -522,7 +776,12 @@
       sg.appendChild(card);
     }
 
-    $("jobLogs").textContent = (job.logs || []).join("\n");
+    const anyWaitingT4 = Object.values(job.shards || {}).some((st) => st && st.stage === "waiting_t4_queue");
+    const isSeedJob = String((job.options || {}).model || "").toLowerCase().includes("seedvr2");
+    if ($("btnRetryT4Now")) $("btnRetryT4Now").hidden = !(anyWaitingT4 && job.state === "running");
+    if ($("btnFallbackCpu")) $("btnFallbackCpu").hidden = !(anyWaitingT4 && job.state === "running" && !isSeedJob);
+
+    renderJobLogs(job);
 
     // Render Before/After Compare if outputs exist
     const outs = job.outputs || [];
@@ -1254,6 +1513,26 @@
       }
     });
 
+    if ($("btnOpenOAuthUrl")) {
+      $("btnOpenOAuthUrl").addEventListener("click", () => {
+        const u = $("inpOAuthUrl").value.trim();
+        if (u) window.open(u, "_blank", "noopener");
+      });
+    }
+    if ($("btnCopyOAuthUrl")) {
+      $("btnCopyOAuthUrl").addEventListener("click", async () => {
+        const u = $("inpOAuthUrl").value.trim();
+        if (!u) return;
+        try {
+          await navigator.clipboard.writeText(u);
+          $("loginStatus").textContent = "已复制授权链接，请粘贴到浏览器打开。";
+        } catch (_) {
+          $("inpOAuthUrl").select();
+          document.execCommand("copy");
+        }
+      });
+    }
+
     $("btnFinishOAuth").addEventListener("click", async () => {
       const code = $("inpOAuthCode").value.trim();
       if (!state.oauthFlowId || !code) {
@@ -1289,11 +1568,51 @@
     });
   }
 
+  async function checkDriveStatus(autoEnable = false) {
+    const primary = Array.from(state.selectedAccounts)[0] || (getVisibleAccounts()[0] && getVisibleAccounts()[0].account);
+    const txt = $("driveStatusText");
+    const row = $("driveActionRow");
+    if (!primary) {
+      if (txt) txt.textContent = "请先绑定并勾选至少 1 个 Colab 账号后再检测 Drive 权限。";
+      return;
+    }
+    if (txt) txt.textContent = autoEnable ? `正在为 ${primary} 尝试自动创建项目并启用 Drive API...` : `正在检测 ${primary} 的 Drive API 与条款状态...`;
+    try {
+      const res = autoEnable
+        ? await apiJson("/api/drive/enable", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ account: primary }),
+          })
+        : await apiJson(`/api/drive/status?account=${encodeURIComponent(primary)}`);
+      state.driveUrls = { tos: res.tos_url || "", enable: res.enable_url || "" };
+      if (txt) txt.textContent = res.message || (res.available ? "Google Drive 已就绪" : "需要完成授权或条款同意");
+      if (row) {
+        row.hidden = Boolean(res.available);
+        if ($("btnDriveOpenTos")) $("btnDriveOpenTos").hidden = !res.needs_tos;
+        if ($("btnDriveOpenApi")) $("btnDriveOpenApi").hidden = !res.needs_api_enable;
+      }
+    } catch (e) {
+      if (txt) txt.textContent = `检测失败：${e.message}`;
+    }
+  }
+
   // ---------- Init ----------
   function init() {
-    $("selModel").addEventListener("change", updateModelDesc);
-    $("selDevice").addEventListener("change", updateRunSummary);
+    $("selModel").addEventListener("change", () => {
+      state.formDirty = true;
+      state.activePreset = null;
+      document.querySelectorAll(".preset-card").forEach((el) => el.classList.remove("active"));
+      renderPresetBadges(null);
+      updateModelDesc();
+      updateRunSummary();
+    });
+    $("selDevice").addEventListener("change", () => {
+      state.formDirty = true;
+      updateRunSummary();
+    });
     $("selFaceRestore").addEventListener("change", () => {
+      state.formDirty = true;
       const v = $("selFaceRestore").value;
       $("faceFidelityWrap").hidden = v === "none";
     });
@@ -1301,13 +1620,102 @@
       $("faceFidelityVal").textContent = Number($("inpFaceFidelity").value).toFixed(2);
     });
     if ($("selTileSharding")) {
-      $("selTileSharding").addEventListener("change", updateRunSummary);
+      $("selTileSharding").addEventListener("change", () => {
+        state.formDirty = true;
+        updateRunSummary();
+      });
     }
+    document.querySelectorAll(".preset-card").forEach((btn) => {
+      btn.addEventListener("click", () => applyScenarioPreset(btn.dataset.preset));
+    });
+    if ($("tabModeFree")) $("tabModeFree").addEventListener("click", () => setComputeMode("free"));
+    if ($("tabModePro")) $("tabModePro").addEventListener("click", () => setComputeMode("pro"));
+    if ($("btnDismissCliBanner")) {
+      $("btnDismissCliBanner").addEventListener("click", () => {
+        if ($("cliUpgradeBanner")) $("cliUpgradeBanner").hidden = true;
+      });
+    }
+    if ($("btnStopAllRuntimes")) {
+      $("btnStopAllRuntimes").addEventListener("click", async () => {
+        const ok = await showConfirmModal(
+          "释放全部云端算力",
+          "将停止所有账号在 Colab 上的活跃运行时以立即止费（正在运行中的任务会中断）。确定继续吗？",
+          "确认释放全部"
+        );
+        if (!ok) return;
+        try {
+          await apiJson("/api/runtimes/stop-all", { method: "POST" });
+          await loadAccounts(true);
+        } catch (e) {
+          alert(`释放失败: ${e.message}`);
+        }
+      });
+    }
+    if ($("btnCheckDrive")) $("btnCheckDrive").addEventListener("click", () => checkDriveStatus(false));
+    if ($("btnAutoEnableDrive")) $("btnAutoEnableDrive").addEventListener("click", () => checkDriveStatus(true));
+    if ($("btnDriveRecheck")) $("btnDriveRecheck").addEventListener("click", () => checkDriveStatus(false));
+    if ($("btnDriveOpenTos")) {
+      $("btnDriveOpenTos").addEventListener("click", () => {
+        if (state.driveUrls.tos) window.open(state.driveUrls.tos, "_blank", "noopener");
+      });
+    }
+    if ($("btnDriveOpenApi")) {
+      $("btnDriveOpenApi").addEventListener("click", () => {
+        if (state.driveUrls.enable) window.open(state.driveUrls.enable, "_blank", "noopener");
+      });
+    }
+    if ($("btnRetryT4Now")) {
+      $("btnRetryT4Now").addEventListener("click", async () => {
+        if (!state.activeJobId) return;
+        try {
+          await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/retry-now`, { method: "POST" });
+        } catch (e) {
+          alert(`立即重问失败: ${e.message}`);
+        }
+      });
+    }
+    if ($("btnFallbackCpu")) {
+      $("btnFallbackCpu").addEventListener("click", async () => {
+        if (!state.activeJobId) return;
+        try {
+          await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/fallback-cpu`, { method: "POST" });
+        } catch (e) {
+          alert(`切换 CPU 失败: ${e.message}`);
+        }
+      });
+    }
+    if ($("btnToggleHumanLog")) {
+      $("btnToggleHumanLog").addEventListener("click", () => {
+        state.logHumanMode = !state.logHumanMode;
+        $("btnToggleHumanLog").textContent = state.logHumanMode ? "💬 大白话日志" : "🛠️ 原始日志";
+        state.renderedLogCount = 0;
+        if (state.activeJob) renderJobLogs(state.activeJob);
+      });
+    }
+    if ($("btnPauseLogScroll")) {
+      $("btnPauseLogScroll").addEventListener("click", () => {
+        state.logAutoScroll = !state.logAutoScroll;
+        $("btnPauseLogScroll").textContent = state.logAutoScroll ? "⏸ 暂停滚底" : "▶️ 恢复滚底";
+      });
+    }
+    if ($("btnCopyLogs")) {
+      $("btnCopyLogs").addEventListener("click", async () => {
+        const text = ((state.activeJob && state.activeJob.logs) || []).join("\n");
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          $("btnCopyLogs").textContent = "✅ 已复制";
+          setTimeout(() => { $("btnCopyLogs").textContent = "📋 复制日志"; }, 1200);
+        } catch (_) {}
+      });
+    }
+
     $("btnRefreshAccounts").addEventListener("click", () => loadAccounts(true));
     $("btnRefreshJobs").addEventListener("click", loadHistory);
     $("btnOpenOutputs").addEventListener("click", () => openFolder(""));
     $("btnShutdown").addEventListener("click", async () => {
-      if (!confirm("确定要退出 Colab Waifu2x Studio 后台服务吗？")) return;
+      const ok = await showConfirmModal("退出后台服务", "确定要退出 Colab Waifu2x Studio 后台服务吗？", "确认退出");
+      if (!ok) return;
       try {
         await fetch("/api/system/shutdown", { method: "POST" });
         window.close();
@@ -1316,8 +1724,8 @@
 
     $("btnSelectFree").addEventListener("click", () => {
       state.selectedAccounts.clear();
-      for (const a of state.accounts) {
-        if (a.tier === "free") state.selectedAccounts.add(a.account);
+      for (const a of getVisibleAccounts()) {
+        state.selectedAccounts.add(a.account);
       }
       renderAccounts();
       updateRunSummary();

@@ -292,16 +292,81 @@ def _drive_upload_file(
     return {"ok": True, "file_id": str(data.get("id") or ""), "name": str(data.get("name") or src.name), "quota_project": qproj}
 
 
-def _dispatch(action: str, params: Dict[str, Any]) -> Any:
+def _drive_check_status(svc: Any, *, account: str, preferred_project: str = "", allow_enable: bool = False) -> Dict[str, Any]:
+    """Check whether Google Drive API & Cloud ToS are ready for the given account."""
+    tos_url = "https://console.cloud.google.com/welcome"
+    enable_url = "https://console.cloud.google.com/apis/library/drive.googleapis.com"
+    try:
+        _sess, _creds, qproj, reason = _resolve_drive_session_and_project(
+            svc, account, preferred_project, allow_create=allow_enable
+        )
+    except Exception as exc:
+        msg = str(exc)
+        low = msg.lower()
+        needs_tos = "terms of service" in low or "tos" in low
+        return {
+            "ok": True,
+            "available": False,
+            "account": account,
+            "quota_project": "",
+            "reason": "GCP_TOS_REQUIRED" if needs_tos else "DRIVE_CHECK_ERROR",
+            "needs_tos": needs_tos,
+            "needs_api_enable": not needs_tos,
+            "tos_url": tos_url,
+            "enable_url": enable_url,
+            "message": msg[:260],
+        }
+    if qproj:
+        return {
+            "ok": True,
+            "available": True,
+            "account": account,
+            "quota_project": qproj,
+            "reason": "",
+            "needs_tos": False,
+            "needs_api_enable": False,
+            "tos_url": tos_url,
+            "enable_url": f"{enable_url}?project={qproj}",
+            "message": f"Google Drive API 已就绪（项目：{qproj}）",
+        }
+    needs_tos = reason == "GCP_TOS_REQUIRED"
+    if needs_tos:
+        msg = f"账号 {account} 尚未同意 Google Cloud 服务条款，请先在浏览器打开 Cloud Console 点击同意条款，再点击复检。"
+    elif reason == "NO_ACTIVE_GCP_PROJECT":
+        msg = f"账号 {account} 暂无可用 GCP 项目，点击「尝试自动启用」可自动创建免费空白项目并启用 Drive API。"
+    else:
+        msg = f"账号 {account} 尚未启用 Google Drive API（{reason or 'UNKNOWN'}），可点「尝试自动启用」或手动打开页面启用。"
+    return {
+        "ok": True,
+        "available": False,
+        "account": account,
+        "quota_project": "",
+        "reason": reason or "DRIVE_UNAVAILABLE",
+        "needs_tos": needs_tos,
+        "needs_api_enable": not needs_tos,
+        "tos_url": tos_url,
+        "enable_url": enable_url,
+        "message": msg,
+    }
+
+
+def _build_local_service() -> Any:
     _setup_sys_path()
     from mcp_server import build_service
     from storage import BridgePaths
 
-    paths = BridgePaths()
-    svc = build_service(paths)
+    return build_service(BridgePaths())
+
+
+def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any:
+    if action == "__ping__":
+        return {"ok": True, "pid": os.getpid()}
 
     if action == "list_accounts":
         return svc.list_accounts(refresh_usage=bool(params.get("refresh_usage", False)))
+
+    if action == "remove_account":
+        return svc.auth_manager.remove_account(str(params["account"]))
 
     if action == "list_runtimes":
         return svc.sync_and_list_runtimes(
@@ -412,10 +477,88 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             mime_type=str(params.get("mime_type") or "application/octet-stream"),
         )
 
+    if action == "drive_check_status":
+        return _drive_check_status(
+            svc,
+            account=str(params["account"]),
+            preferred_project=str(params.get("quota_project") or ""),
+            allow_enable=False,
+        )
+
+    if action == "drive_auto_enable":
+        return _drive_check_status(
+            svc,
+            account=str(params["account"]),
+            preferred_project=str(params.get("quota_project") or ""),
+            allow_enable=True,
+        )
+
     raise ValueError(f"Unsupported bridge RPC action: {action!r}")
 
 
+def _dispatch(action: str, params: Dict[str, Any]) -> Any:
+    svc = _build_local_service()
+    return _dispatch_with_service(svc, action, params)
+
+
+def _run_serve_loop() -> int:
+    """Persistent NDJSON RPC loop with fd-1 protocol isolation."""
+    proto_fd = os.dup(1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    # Redirect Python sys.stdout to stderr so third-party prints never corrupt NDJSON responses
+    sys.stdout = sys.stderr
+
+    def _emit(payload: Dict[str, Any]) -> None:
+        proto_out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        proto_out.flush()
+
+    svc = None
+    try:
+        svc = _build_local_service()
+    except Exception as exc:
+        _emit({"id": "", "ok": False, "error": f"Service init failed: {exc}", "code": "INIT_ERROR"})
+        return 1
+
+    try:
+        while True:
+            raw_line = sys.stdin.buffer.readline()
+            if not raw_line:
+                break
+            text = raw_line.decode("utf-8-sig", errors="replace").strip()
+            if not text:
+                continue
+            req_id = ""
+            try:
+                req = json.loads(text)
+                req_id = str(req.get("id") or "")
+                action = str(req.get("action") or "").strip()
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+                if action == "__shutdown__":
+                    _emit({"id": req_id, "ok": True, "data": {"bye": True, "pid": os.getpid()}})
+                    break
+                data = _dispatch_with_service(svc, action, params)
+                _emit({"id": req_id, "ok": True, "data": data})
+            except Exception as exc:
+                code = getattr(exc, "code", type(exc).__name__)
+                details = getattr(exc, "details", None)
+                payload: Dict[str, Any] = {
+                    "id": req_id,
+                    "ok": False,
+                    "error": str(exc),
+                    "code": str(code),
+                }
+                if details is not None:
+                    payload["details"] = details
+                _emit(payload)
+    finally:
+        with contextlib.suppress(Exception):
+            proto_out.close()
+    return 0
+
+
 def main() -> int:
+    if "--serve" in sys.argv[1:]:
+        return _run_serve_loop()
     raw = sys.stdin.buffer.read().decode("utf-8-sig").strip()
     if not raw:
         sys.stdout.write(json.dumps({"ok": False, "error": "Empty RPC request", "code": "EMPTY_REQUEST"}))

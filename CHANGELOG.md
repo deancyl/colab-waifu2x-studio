@@ -2,6 +2,20 @@
 
 All notable changes to **Colab Waifu2x Studio** are documented in this file.
 
+## [1.3.0] - 2026-12-18
+
+Major desktop UX & architecture upgrade bringing persistent bridge worker pooling, Free/Pro hard isolation, foolproof scenario presets, instant queue-to-CPU fallback, Drive preflight guidance, and Windows `TaskbarCreated` tray self-healing.
+
+### Persistent Bridge Pool & Account Management (`colab-waifu2x-gui`)
+- **Persistent Bridge Worker Pool (`bridge_worker_cli.py --serve` & `bridge_adapter.py`)**: Replaced per-call Python cold starts with a pooled NDJSON daemon (`max_workers=4`, `os.dup(1)` fd-1 protocol isolation, `idle_ttl_sec=300s`, symmetric `adapter.close()` + `atexit` cleanup).
+- **Free / Pro Hard Isolation & Account Unbind**: Added Free/Pro mode tabs (`compute_mode=free|pro`) enforced on both frontend and backend (`POST /api/jobs`) to prevent accidental Pro CCU burn, plus GUI account unbinding (`DELETE /api/accounts/{account}`), `eligible_gpus` badges, and zero-subprocess `google-colab-cli >= 0.8.1` version banner.
+- **Google Drive Preflight Guidance (`GET /api/drive/status`, `POST /api/drive/enable`)**: Added upfront Drive ToS/API check card with one-click auto-enable, browser jump, and instant recheck, plus OAuth link open/copy fallbacks.
+
+### GPU Queue Interactivity, Tray & Foolproof UX
+- **Instant Queue Wakeup (`retry-now` & `fallback-cpu`)**: While waiting in `waiting_t4_queue`, users can click **「⚡ 立即重问」** to probe T4 immediately or **「⚡ 不等了，立即切 CPU」** to switch directly into Approach C multi-account CPU dynamic tile sharding.
+- **4-Item System Tray + `TaskbarCreated` Self-Healing (`tray_helper.py`)**: Upgraded tray menu with one-click **「释放全部云端算力」** and added a Win32 message sink listening for `TaskbarCreated` / sleep resume so the tray icon automatically recovers if Explorer restarts.
+- **Foolproof 4-Scenario Presets & Non-Disruptive Human Logs**: Added 4 one-click scenario cards (`通用高清 4x`, `动漫二次元极速`, `人像老照片精修`, `严重模糊脑补 SeedVR2`) with capability badges, folded all 21 models & expert knobs into `<details>`, upgraded logs to incremental `appendChild` + `getSelection()` protection + pause-scroll + human/raw toggle, and added a global active-job conflict confirmation dialog.
+
 ## [1.2.1] - 2026-12-18
 
 Hardened `colab-bridge` against proxy/network drops, stale hot-kernel hangs, WebSocket mid-run disconnects, and crash-orphaned Pro assignments.

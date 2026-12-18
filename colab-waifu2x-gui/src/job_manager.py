@@ -179,6 +179,8 @@ class Waifu2xJobManager:
         self._lock = threading.RLock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
+        self._queue_retry_events: Dict[str, threading.Event] = {}
+        self._queue_cpu_fallback_events: Dict[str, threading.Event] = {}
         self._stop_all = threading.Event()
         self._threads: List[threading.Thread] = []
         self._load_existing_jobs()
@@ -271,6 +273,83 @@ class Waifu2xJobManager:
                 self._save_job(job)
                 return True
             return False
+
+    def _get_queue_events(self, job_id: str) -> Tuple[threading.Event, threading.Event]:
+        with self._lock:
+            retry_ev = self._queue_retry_events.setdefault(job_id, threading.Event())
+            fb_ev = self._queue_cpu_fallback_events.setdefault(job_id, threading.Event())
+            return retry_ev, fb_ev
+
+    def retry_t4_now(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.get("state") not in {"queued", "running"}:
+                return False
+            retry_ev = self._queue_retry_events.setdefault(job_id, threading.Event())
+            retry_ev.set()
+            self._append_log_locked(job, "⚡ 收到立即重问指令，正在唤醒排队节点发起新一轮 T4 探测...")
+            self._save_job(job)
+            return True
+
+    def fallback_job_to_cpu(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.get("state") not in {"queued", "running"}:
+                return False
+            opts = job.get("options") if isinstance(job.get("options"), dict) else {}
+            if "seedvr2" in str(opts.get("model") or "").lower():
+                return False
+            fb_ev = self._queue_cpu_fallback_events.setdefault(job_id, threading.Event())
+            fb_ev.set()
+            self._append_log_locked(job, "⚡ 收到立即切 CPU 指令，退出 T4 排队并切入多账号 CPU 优化模式...")
+            self._save_job(job)
+            return True
+
+    def get_active_conflict_info(self, selected_accounts: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        sel = {str(a).strip() for a in (selected_accounts or []) if str(a).strip()}
+        with self._lock:
+            active_jobs = []
+            overlapping: List[str] = []
+            for j in self._jobs.values():
+                if j.get("state") in {"queued", "running"}:
+                    accs = [str(a) for a in (j.get("accounts") or [])]
+                    overlap = sorted(sel.intersection(accs))
+                    if overlap:
+                        overlapping.extend(overlap)
+                    active_jobs.append({
+                        "job_id": j.get("job_id"),
+                        "state": j.get("state"),
+                        "accounts": accs,
+                        "model": (j.get("options") or {}).get("model", ""),
+                    })
+            return {
+                "has_active": bool(active_jobs),
+                "active_jobs": active_jobs,
+                "overlapping_accounts": sorted(set(overlapping)),
+            }
+
+    def stop_all_runtimes(self) -> Dict[str, Any]:
+        """Release all active cloud runtimes across all known accounts."""
+        stopped: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        try:
+            rt_data = self.adapter.list_runtimes(sync_remote=True)
+            rts = rt_data.get("runtimes") if isinstance(rt_data, dict) else []
+        except Exception as exc:
+            return {"ok": False, "stopped": [], "errors": [str(exc)]}
+        seen_accounts: List[str] = []
+        for rt in (rts or []):
+            if isinstance(rt, dict):
+                acc = str(rt.get("account") or "").strip()
+                if acc and acc not in seen_accounts:
+                    seen_accounts.append(acc)
+        for acc in seen_accounts:
+            try:
+                self.adapter.stop_runtime(account=acc, stop_all_for_account=True)
+                stopped.append({"account": acc})
+            except Exception as exc:
+                errors.append(f"{acc}: {exc}")
+        return {"ok": len(errors) == 0, "stopped": stopped, "errors": errors}
 
     def _append_log_locked(self, job: Dict[str, Any], message: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -1471,6 +1550,18 @@ class Waifu2xJobManager:
                             and ((not allow_cpu_fallback) or (is_seedvr2_model and not is_pro))
                         )
                         if can_queue_t4 and time.monotonic() < wait_deadline:
+                            retry_ev, fb_ev = self._get_queue_events(job_id)
+                            if fb_ev.is_set() and (not is_seedvr2_model):
+                                _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切换纯 CPU 优化模式...")
+                                gpu_arg = None
+                                session_name = self.default_session_name
+                                _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (用户切CPU)")
+                                if _has_warm(session_name):
+                                    _log(f"命中存活 CPU 热实例 {session_name}，跳过冷分配。")
+                                else:
+                                    self.adapter.create_runtime(account=account, session_name=session_name, gpu=None)
+                                    _log(f"CPU 运行时 {session_name} 已就绪。")
+                                break
                             elapsed_s = int(time.monotonic() - wait_started)
                             _set_shard(
                                 stage="waiting_t4_queue",
@@ -1478,10 +1569,27 @@ class Waifu2xJobManager:
                                 current_item=f"暂无空闲 T4 · 第 {wait_attempt} 轮 · 已等 {elapsed_s}s",
                             )
                             _log(f"⏳ 暂无空闲 T4，低频排队等待中（第 {wait_attempt} 轮 · 已等 {elapsed_s}s · 0 CCU 消耗）...")
-                            rem = max(0.0, wait_deadline - time.monotonic())
-                            if cancel_ev.wait(min(wait_interval_sec, rem)) or self._stop_all.is_set():
-                                _set_shard(state="cancelled", stage="cancelled")
-                                return
+                            slice_end = min(wait_deadline, time.monotonic() + wait_interval_sec)
+                            switched_cpu = False
+                            while time.monotonic() < slice_end:
+                                if cancel_ev.is_set() or self._stop_all.is_set():
+                                    _set_shard(state="cancelled", stage="cancelled")
+                                    return
+                                if fb_ev.is_set() and (not is_seedvr2_model):
+                                    switched_cpu = True
+                                    break
+                                if retry_ev.is_set():
+                                    retry_ev.clear()
+                                    break
+                                cancel_ev.wait(min(0.2, max(0.01, slice_end - time.monotonic())))
+                            if switched_cpu:
+                                _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切换纯 CPU 优化模式...")
+                                gpu_arg = None
+                                session_name = self.default_session_name
+                                _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (用户切CPU)")
+                                if not _has_warm(session_name):
+                                    self.adapter.create_runtime(account=account, session_name=session_name, gpu=None)
+                                break
                             continue
                         if gpu_arg and allow_cpu_fallback and not is_auth_err:
                             if is_seedvr2_model and not is_pro:
@@ -2235,6 +2343,13 @@ class Waifu2xJobManager:
                                     _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (T4降级·拆块)")
                                     break
                                 if wait_for_t4 and (not is_auth_err) and time.monotonic() < wait_deadline:
+                                    retry_ev, fb_ev = self._get_queue_events(job_id)
+                                    if fb_ev.is_set() and (not race_only):
+                                        _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切入多账号纯 CPU 动态 Tile 任务池...")
+                                        gpu_arg = None
+                                        session_name = self.default_session_name
+                                        _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (用户切CPU·拆块)")
+                                        break
                                     if t4_winner_ev.is_set():
                                         _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
                                         _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4，本节点结束排队让位。")
@@ -2247,6 +2362,7 @@ class Waifu2xJobManager:
                                     )
                                     _log(f"⏳ 暂无空闲 T4，低频排队等待中（第 {wait_attempt} 轮 · 已等 {elapsed_s}s · 0 CCU 消耗）...")
                                     slice_end = min(wait_deadline, time.monotonic() + wait_interval_sec)
+                                    switched_cpu = False
                                     while time.monotonic() < slice_end:
                                         if cancel_ev.is_set() or self._stop_all.is_set():
                                             _set_shard(state="cancelled", stage="cancelled")
@@ -2254,7 +2370,19 @@ class Waifu2xJobManager:
                                         if t4_winner_ev.is_set():
                                             _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
                                             return
+                                        if fb_ev.is_set() and (not race_only):
+                                            switched_cpu = True
+                                            break
+                                        if retry_ev.is_set():
+                                            retry_ev.clear()
+                                            break
                                         cancel_ev.wait(min(0.2, max(0.01, slice_end - time.monotonic())))
+                                    if switched_cpu:
+                                        _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切入多账号纯 CPU 动态 Tile 任务池...")
+                                        gpu_arg = None
+                                        session_name = self.default_session_name
+                                        _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (用户切CPU·拆块)")
+                                        break
                                     continue
                                 if race_only:
                                     if t4_winner_ev.is_set():
