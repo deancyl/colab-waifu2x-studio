@@ -123,7 +123,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         pro_max_runtime_sec=int(cfg.get("pro_max_runtime_sec") or 1800),
     )
 
-    api = FastAPI(title=APP_TITLE, version="1.2.0")
+    api = FastAPI(title=APP_TITLE, version="1.2.1")
     api.state.adapter = adapter
     api.state.job_mgr = job_mgr
     api.state.config = cfg

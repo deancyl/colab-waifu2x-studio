@@ -633,6 +633,247 @@ class ColabServiceTests(unittest.TestCase):
         finally:
             self.svc._client_factory = orig_factory
 
+    def test_pending_assign_persisted_on_timeout_and_reconciled_by_watchdog(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from colab_cli.client import Accelerator, AssignmentVariant
+
+        orig_factory = self.svc._client_factory
+
+        remote_list = []
+        unassigned_list = []
+
+        class CrashAfterRemoteAssignClient:
+            def __init__(self, account):
+                self.account = account
+
+            def assign(self, notebook_hash, variant=AssignmentVariant.DEFAULT, accelerator=Accelerator.NONE, shape=None):
+                ep = "ep-orphan-pro-1"
+                proxy = SimpleNamespace(
+                    token="tok-orphan",
+                    url="https://orphan.colab.test",
+                    expires_at=lambda: datetime.now(timezone.utc) + timedelta(hours=1),
+                )
+                remote_list.append(
+                    SimpleNamespace(
+                        endpoint=ep,
+                        accelerator=accelerator,
+                        variant=variant,
+                        machine_shape=0,
+                        runtime_proxy_info=proxy,
+                    )
+                )
+                raise TimeoutError("simulated proxy drop after remote assign")
+
+            def list_assignments(self):
+                return list(remote_list)
+
+            def unassign(self, endpoint):
+                unassigned_list.append((self.account, endpoint))
+                remote_list[:] = [a for a in remote_list if a.endpoint != endpoint]
+
+        self.svc._client_factory = lambda acc: CrashAfterRemoteAssignClient(acc)
+        try:
+            with self.assertRaises(Exception):
+                self.svc.create_runtime(
+                    account="pro_acc",
+                    session_name="orphan-l4",
+                    gpu="L4",
+                    probe_eligibility=False,
+                    adopt_existing=False,
+                )
+            pending = self.repo.list_pending_assigns("pro_acc")
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0].session_name, "orphan-l4")
+
+            # Backdate pending assign past pro_idle_ttl_sec so watchdog reconciles & reaps orphan
+            old_iso = (datetime.now(timezone.utc) - timedelta(seconds=self.config.pro_idle_ttl_sec + 60)).isoformat()
+            pending[0].created_at = old_iso
+            self.repo.upsert_pending_assign(pending[0])
+
+            reaped = self.svc.reap_idle_pro_sessions()
+            self.assertTrue(any(ep == "ep-orphan-pro-1" for _, ep in unassigned_list))
+            self.assertEqual(self.repo.list_pending_assigns("pro_acc"), [])
+            self.assertGreaterEqual(len(reaped), 1)
+        finally:
+            self.svc._client_factory = orig_factory
+
+    def test_assign_transient_proxy_error_rebuilds_client_and_retries(self) -> None:
+        from types import SimpleNamespace
+        import requests
+
+        orig_factory = self.svc._client_factory
+        orig_sleep = getattr(self.svc, "_sleep", None)
+        self.fake_state["assignments"]["free_acc"] = {}
+        events = {"created": 0, "closed": 0, "assign_calls": 0}
+
+        class FlakyProxyClient(FakeColabClient):
+            def __init__(self, account, state):
+                super().__init__(account, state)
+                events["created"] += 1
+                self.session = SimpleNamespace(close=self._close_session)
+
+            def _close_session(self):
+                events["closed"] += 1
+
+            def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                events["assign_calls"] += 1
+                if events["assign_calls"] == 1:
+                    raise requests.exceptions.ProxyError(
+                        "Unable to connect to proxy: RemoteDisconnected('Remote end closed connection')"
+                    )
+                return super().assign(notebook_hash, variant=variant, accelerator=accelerator, shape=shape)
+
+        self.svc._client_factory = lambda acc: FlakyProxyClient(acc, self.fake_state)
+        self.svc._sleep = lambda _sec: None
+        try:
+            res = self.svc.create_runtime(
+                account="free_acc",
+                session_name="proxy-retry-cpu",
+                probe_eligibility=False,
+                adopt_existing=False,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(events["assign_calls"], 2)
+            self.assertGreaterEqual(events["created"], 2)
+            self.assertGreaterEqual(events["closed"], 1)
+        finally:
+            self.svc._client_factory = orig_factory
+            if orig_sleep is not None:
+                self.svc._sleep = orig_sleep
+
+    def test_exec_code_cleans_up_orphan_busy_kernel_before_execution(self) -> None:
+        self.svc.create_runtime(account="free_acc", session_name="hot-orphan", probe_eligibility=False)
+        rec = self.repo.get_session("free_acc", "hot-orphan")
+        assert rec is not None
+        rec.kernel_id = "k-orphan-busy"
+        rec.session_id = "sid-orphan"
+        self.repo.upsert_session(rec)
+
+        calls = {"states": 0, "interrupted": 0}
+
+        class FakeKernelApi:
+            def get_kernel_state(self, url: str, token: str, kernel_id: str):
+                calls["states"] += 1
+                return "busy" if calls["interrupted"] == 0 else "idle"
+
+            def interrupt_kernel(self, url: str, token: str, kernel_id: str) -> None:
+                calls["interrupted"] += 1
+
+        orig_api = getattr(self.svc, "_kernel_api_factory", None)
+        orig_sleep = getattr(self.svc, "_sleep", None)
+        self.svc._kernel_api_factory = lambda: FakeKernelApi()
+        self.svc._sleep = lambda _sec: None
+        try:
+            res = self.svc.exec_code("print('after-cleanup')", account="free_acc", session_name="hot-orphan")
+            self.assertTrue(res["ok"])
+            self.assertEqual(calls["interrupted"], 1)
+            self.assertGreaterEqual(calls["states"], 2)
+        finally:
+            if orig_api is not None:
+                self.svc._kernel_api_factory = orig_api
+            if orig_sleep is not None:
+                self.svc._sleep = orig_sleep
+
+    def test_exec_code_ws_disconnect_refreshes_token_and_resumes_same_msg_id(self) -> None:
+        from types import SimpleNamespace
+        import queue as _q
+        import threading as _th
+
+        self.svc.create_runtime(account="free_acc", session_name="ws-resume", probe_eligibility=False)
+        rec = self.repo.get_session("free_acc", "ws-resume")
+        assert rec is not None
+        rec.kernel_id = "k-ws-1"
+        rec.session_id = "sid-ws-1"
+        self.repo.upsert_session(rec)
+
+        tracker = {"execute_calls": 0, "runtime_inits": 0, "tokens_seen": []}
+
+        class FakeWsClient:
+            def __init__(self, conn_idx: int):
+                self._conn_idx = conn_idx
+                self.connection_ready = _th.Event()
+                self.connection_ready.set()
+                self._iopub: _q.Queue = _q.Queue()
+                self._shell: _q.Queue = _q.Queue()
+                self._step = 0
+                if conn_idx == 1:
+                    self._iopub.put({
+                        "header": {"msg_type": "stream"},
+                        "parent_header": {"msg_id": "msg-fixed-1"},
+                        "content": {"name": "stdout", "text": "part1\n"},
+                    })
+                else:
+                    self._iopub.put({
+                        "header": {"msg_type": "stream"},
+                        "parent_header": {"msg_id": "msg-fixed-1"},
+                        "content": {"name": "stdout", "text": "part2\n"},
+                    })
+                    self._iopub.put({
+                        "header": {"msg_type": "status"},
+                        "parent_header": {"msg_id": "msg-fixed-1"},
+                        "content": {"execution_state": "idle"},
+                    })
+                    self._shell.put({
+                        "header": {"msg_type": "execute_reply"},
+                        "parent_header": {"msg_id": "msg-fixed-1"},
+                        "content": {"status": "ok"},
+                    })
+
+            def execute(self, code: str, allow_stdin: bool = False) -> str:
+                tracker["execute_calls"] += 1
+                return "msg-fixed-1"
+
+            def get_iopub_msg(self, timeout: float = 1.0):
+                self._step += 1
+                if self._conn_idx == 1 and self._step >= 2:
+                    self.connection_ready.clear()
+                    raise _q.Empty()
+                return self._iopub.get(timeout=0.05)
+
+            def get_shell_msg(self, timeout: float = 1.0):
+                return self._shell.get(timeout=0.05)
+
+        class FakeStreamingRuntime:
+            def __init__(self, **kw):
+                tracker["runtime_inits"] += 1
+                tracker["tokens_seen"].append(kw.get("token"))
+                self._ws = FakeWsClient(tracker["runtime_inits"])
+                self.kernel_client = SimpleNamespace(_manager=SimpleNamespace(client=self._ws))
+
+            def execute_code(self, code, allow_stdin=False, timeout=None):
+                raise AssertionError("Streaming reconnect path should be used instead of raw execute_code")
+
+            def stop(self, shutdown_kernel: bool = False):
+                pass
+
+        class IdleKernelApi:
+            def get_kernel_state(self, url: str, token: str, kernel_id: str):
+                return "idle"
+
+            def interrupt_kernel(self, url: str, token: str, kernel_id: str) -> None:
+                pass
+
+        orig_rt = self.svc._runtime_factory
+        orig_api = getattr(self.svc, "_kernel_api_factory", None)
+        orig_sleep = getattr(self.svc, "_sleep", None)
+        self.svc._runtime_factory = lambda **kw: FakeStreamingRuntime(**kw)
+        self.svc._kernel_api_factory = lambda: IdleKernelApi()
+        self.svc._sleep = lambda _sec: None
+        try:
+            res = self.svc.exec_code("print('stream')", account="free_acc", session_name="ws-resume")
+            self.assertTrue(res["ok"])
+            self.assertEqual(tracker["execute_calls"], 1)
+            self.assertEqual(tracker["runtime_inits"], 2)
+            self.assertIn("part1", res["stdout"])
+            self.assertIn("part2", res["stdout"])
+        finally:
+            self.svc._runtime_factory = orig_rt
+            if orig_api is not None:
+                self.svc._kernel_api_factory = orig_api
+            if orig_sleep is not None:
+                self.svc._sleep = orig_sleep
+
 
 if __name__ == "__main__":
     unittest.main()

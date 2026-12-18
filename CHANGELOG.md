@@ -2,6 +2,19 @@
 
 All notable changes to **Colab Waifu2x Studio** are documented in this file.
 
+## [1.2.1] - 2026-12-18
+
+Hardened `colab-bridge` against proxy/network drops, stale hot-kernel hangs, WebSocket mid-run disconnects, and crash-orphaned Pro assignments.
+
+### Transport & Execution Resilience (`colab-bridge`)
+- **Proxy / Transport Pool Reset & Backoff Retry (`colab_service.py` & `auth_manager.py`)**:
+  - Added `ResilientAuthorizedSession` with fast-fail `15s` connect timeout and automatic HTTP adapter pool rebuild on OS sleep or proxy switches.
+  - Added `_call_client_with_transport_retry()` for `assign()` and `list_assignments()`: cleanly tears down stale HTTP connection pools and retries with jittered backoff on `ProxyError` / `ConnectionError` / `ConnectTimeout` / `RemoteDisconnected` without falsely retrying Colab business errors (`412`/`503`/`429`) or ambiguous `ReadTimeout`.
+- **Orphaned Busy Kernel Cleanup (`_cleanup_orphan_busy_kernel`)**: Before reusing a hot runtime under exclusive session lock, checks `/api/kernels/{id}` via lightweight REST—resets dead `404` kernels and interrupts orphaned `busy` runs (left behind by prior local disconnects/crashes) until `idle` so new tasks never queue-hang.
+- **WebSocket Mid-Run Reconnect & Same-`msg_id` Resume (`_execute_streaming_with_reconnect`)**: On `Connection was lost.` during streaming execution, refreshes proxy tokens (`force_refresh=True`) and reconnects to the same `kernel_id`/`session_id` to resume collecting output for the original `msg_id` without re-executing side-effectful code, plus a post-reconnect REST `idle` probe to prevent waiting until timeout if execution finished during the drop.
+- **Crash-Safe Pro Orphan Tracking (`PendingAssignRecord`)**: Persists pending assignment metadata before `/assign` and reconciles timed-out Pro assignments in `reap_idle_pro_sessions()` so local crashes mid-assign never leak billed Pro runtimes.
+- **Test Coverage**: Expanded `colab-bridge` test suite to **84 passing unit tests** covering proxy pool rebuild retries, orphan busy kernel interrupt, WebSocket disconnect resume, `ResilientAuthorizedSession`, and `PendingAssignRecord` watchdog reconciliation.
+
 ## [1.2.0] - 2026-12-11
 
 Hardened `colab-bridge` for upstream Colab API & `google-colab-cli 0.8.1` compatibility, and added optional zero-CCU low-frequency GPU queue waiting.

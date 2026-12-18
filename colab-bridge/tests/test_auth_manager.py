@@ -128,6 +128,50 @@ class AuthManagerTests(unittest.TestCase):
             mgr.get_credentials("ghost")
         self.assertEqual(ctx.exception.code, "NEED_AUTH")
 
+    def test_resilient_authorized_session_timeout_and_pool_reset(self) -> None:
+        import requests
+        from auth_manager import ResilientAuthorizedSession
+
+        class DummyCreds:
+            valid = True
+            token = "dummy-token"
+
+            def apply(self, headers, token=None):
+                headers["authorization"] = "Bearer dummy-token"
+
+            def before_request(self, request, method, url, headers):
+                self.apply(headers)
+
+        sess = ResilientAuthorizedSession(DummyCreds(), connect_timeout=15.0, read_timeout=90.0)
+        self.assertEqual(sess._normalize_timeout(None), (15.0, 90.0))
+        self.assertEqual(sess._normalize_timeout(120.0), (15.0, 120.0))
+        self.assertEqual(sess._normalize_timeout(5.0), (5.0, 5.0))
+
+        calls = {"n": 0, "resets": 0}
+        orig_reset = sess._reset_pools
+
+        def spy_reset():
+            calls["resets"] += 1
+            orig_reset()
+
+        sess._reset_pools = spy_reset  # type: ignore[method-assign]
+
+        def fake_super_request(self_obj, method, url, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise requests.exceptions.ConnectTimeout("stale pool after sleep")
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b'{"ok": true}'
+            return resp
+
+        from unittest.mock import patch
+        with patch("google.auth.transport.requests.AuthorizedSession.request", new=fake_super_request):
+            r = sess.request("GET", "https://colab.research.google.com/tun/m/ccu-info")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(calls["resets"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
