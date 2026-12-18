@@ -153,6 +153,8 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
         bridge_dir = ROOT.parent / "colab-bridge"
         adapter = ColabBridgeAdapter(bridge_dir)
         health = adapter.health_check()
+        if not health.get("bridge_python_exists"):
+            self.skipTest("Local colab-bridge .venv not present in CI")
         self.assertTrue(health["ok"], f"Bridge unhealthy: {health}")
 
         catalog, aliases = adapter.load_model_catalog()
@@ -183,6 +185,11 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
 
         bridge_dir = ROOT.parent / "colab-bridge"
         bridge_py = bridge_dir / ".venv" / "Scripts" / "python.exe"
+        if not bridge_py.is_file():
+            alt = bridge_dir / ".venv" / "bin" / "python"
+            bridge_py = alt if alt.is_file() else bridge_py
+        if not bridge_py.is_file():
+            self.skipTest("Local colab-bridge .venv not present in CI")
         probe_code = "\n".join(
             [
                 "import inspect, json, sys",
