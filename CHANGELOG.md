@@ -2,6 +2,15 @@
 
 All notable changes to **Colab Waifu2x Studio** are documented in this file.
 
+## [1.3.1] - 2026-12-18
+
+Windows desktop shell hardening aligned with `colab-studio-core` best practices.
+
+### Desktop Shell Hardening (`colab-waifu2x-gui`)
+- **Windows Exclusive Port Probing (`main.py`)**: Updated `find_available_port()` to use `socket.SO_EXCLUSIVEADDRUSE` on Windows (falling back to `SO_REUSEADDR` on non-Windows platforms), preventing false-positive port probes when another process already owns the port.
+- **`pythonw.exe` Console-Less Stream Guard (`main.py`)**: Added `ensure_valid_stdio(logs_dir)` (redirecting `None` `sys.stdout`/`sys.stderr` to `logs/stdio.log` with `os.devnull` fallback) at module load and `main()` entry, and passed `log_config=None` to `uvicorn.run()` to eliminate `pythonw.exe` startup crashes on missing console streams.
+- **Test Coverage**: Added `test_windows_exclusive_port_probe_and_pythonw_stdio_guard` in `tests/test_gui_app.py` (28 passing GUI tests).
+
 ## [1.3.0] - 2026-12-18
 
 Major desktop UX & architecture upgrade bringing persistent bridge worker pooling, Free/Pro hard isolation, foolproof scenario presets, instant queue-to-CPU fallback, Drive preflight guidance, and Windows `TaskbarCreated` tray self-healing.

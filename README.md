@@ -4,7 +4,7 @@
 
 **本地零显卡 / 零 PyTorch 的 Google Colab 多架构万能图像超分、人像精修与单步扩散全套方案**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.0-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.2.0)
+[![Release](https://img.shields.io/badge/Release-v1.3.1-2563eb?style=flat-square)](https://github.com/deancyl/colab-waifu2x-studio/releases/tag/v1.3.1)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/deancyl/colab-waifu2x-studio/blob/main/colab-bridge/examples/colab_waifu2x_studio.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d?style=flat-square)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776ab?style=flat-square)](https://www.python.org/)
@@ -71,10 +71,13 @@
 - Google Colab Python 3.13 默认预装 **OpenCV 5.0.0**（移除了传统 `cv2.CascadeClassifier`）。
 - 本项目使用 OpenCV 内置 **YuNet CNN (`cv2.FaceDetectorYN`)** 进行多尺度人脸 + 5 点关键点检测，并用 **`estimateAffinePartial2D` 做 FFHQ 512×512 精确仿射对齐**，再经 `GFPGAN v1.4` / `CodeFormer` 推理与高斯羽化局部融合贴回（在分布式拆块模式下严格于整图拼完后执行，绝不切碎人脸）。
 
-### 4. 桌面端实用工具箱
-- **交互式「✂️ 先裁剪再超分」**：内置画布框选与 `640px / 1024px / 正方形` 预设，大原图只裁主体可节省 **90%+ 算力与耗时**。
-- **2D 相机级前后对比器**：`translate3d + scale` 硬件加速对齐，支持指针中心滚轮缩放（8%～800%）、拖拽平移、**卷帘 / 并排联动 / 按住空格全图看原图** 以及原生全屏。
-- **L1 实时逐张回传 + L2 Google Drive 防丢备份**：免重登复用现有 OAuth Token（独立隔离目录 `colab/colab-waifu2x/<job_id>/`），支持已同意云条款账号**自动新建空白免费 GCP 配额项目**。
+### 4. 桌面端实用工具箱与稳定性加固（v1.3.x）
+- **4 档傻瓜场景预设 + 专家抽屉**：内置「通用高清 4x / 动漫二次元极速 / 人像老照片精修 / 严重模糊脑补 SeedVR2」一键卡片与能力徽章，21 款完整模型与高级参数折叠于 `<details>` 抽屉。
+- **Free / Pro 算力硬隔离 & 账号自助管理**：前后端双重校验 `Free / Pro` 模式防误烧 CCU；支持客户端内解绑账号、`eligible_gpus` 徽章展示、零子进程 `google-colab-cli >= 0.8.1` 升级横幅、以及 **Google Drive 条款/API 前置自检与一键开通**。
+- **常驻桥接池 & T4 排队即时交互**：`bridge_worker_cli.py --serve` 常驻多进程池消除每次轮询冷启开销；T4 排队等待时支持「⚡ 立即重问」与「⚡ 不等了，立即切 CPU」秒级切换方案 C。
+- **Windows 桌面级托盘与无黑框加固**：4 项系统托盘（含一键「释放全部云端算力」）+ `TaskbarCreated` 托盘自愈重注册；Windows 端口探测采用 `SO_EXCLUSIVEADDRUSE` 防误判；启动入口集成 `ensure_valid_stdio(logs_dir)` + `uvicorn log_config=None` 彻底杜绝 `pythonw.exe` 无控制台流崩溃。
+- **交互式「✂️ 先裁剪再超分」 & 2D 相机级前后对比器**：内置画布框选与 `640px / 1024px / 正方形` 预设（可省 **90%+** 算力）；对比器支持 `translate3d + scale` 指针中心滚轮缩放（8%～800%）、拖拽平移、**卷帘 / 并排联动 / 按住空格看原图** 及原生全屏。
+- **L1 实时逐张回传 + L2 Google Drive 防丢备份 + 不打断选区日志**：免重登复用现有 OAuth Token（独立目录 `colab/colab-waifu2x/<job_id>/`）；实时日志支持大白话/原始双视图、选区保护与暂停滚底，并配备全局进行中任务冲突二次确认弹窗。
 
 ---
 
@@ -109,7 +112,7 @@ cd colab-waifu2x-studio
 ```text
 colab-waifu2x-studio/
 ├── setup.ps1                                # Windows 一键全量部署脚本（Plugin + GUI + 快捷方式）
-├── CHANGELOG.md                             # 版本更新日志（含 v1.2.0 / v1.1.0 / v1.0.0）
+├── CHANGELOG.md                             # 版本更新日志（含 v1.3.1 / v1.3.0 / v1.2.x / v1.1.0 / v1.0.0）
 ├── docs/wiki/                               # 完整多页百科文档（与 GitHub Wiki 同步）
 ├── colab-bridge/                            # Google Colab 多账号 OAuth/Runtime/Jupyter 桥接与引擎
 │   ├── src/                                 # MCP Server、多账号路由器、Storage、AuthManager
@@ -124,11 +127,12 @@ colab-waifu2x-studio/
 │   └── tests/                               # 单元测试（含 Notebook 字节级同步门禁）
 └── colab-waifu2x-gui/                       # 零本地 PyTorch FastAPI + Edge --app 桌面客户端
     ├── src/
-    │   ├── main.py                          # FastAPI 后端、Win32 单实例锁、独立 Edge --app 窗口、系统托盘
-    │   ├── job_manager.py                   # 方案 C 协调器、T4 竞速、双层自愈重连、L1+L2 断点续传
+    │   ├── main.py                          # FastAPI 后端、Win32 单实例锁、SO_EXCLUSIVEADDRUSE 端口探测、pythonw stdio 保护
+    │   ├── tray_helper.py                   # 4 项系统托盘（含释放全部算力）+ TaskbarCreated 自愈重注册
+    │   ├── job_manager.py                   # 方案 C 协调器、T4 竞速/排队即时切 CPU、双层自愈重连、L1+L2 断点续传
     │   ├── tile_sharding.py                 # 激活策略、DynamicTilePool、零接缝本地拼接器
-    │   ├── bridge_adapter.py / bridge_worker_cli.py
-    │   └── static/                          # 暗/亮自适应前端、裁剪工具、2D 相机对比查看器
+    │   ├── bridge_adapter.py / bridge_worker_cli.py  # 常驻 NDJSON 桥接进程池（fd-1 协议隔离）
+    │   └── static/                          # 4 场景预设、Free/Pro 隔离、Drive 自检卡、裁剪工具、2D 相机对比查看器
     ├── config/config.example.json
     ├── run.ps1 / run-gui.vbs / stop.ps1 / create-shortcut.ps1
     └── tests/                               # GUI 核心安全 + 方案 C + AST/CSS 防复发门禁测试

@@ -39,13 +39,22 @@ STATIC_DIR = SRC_DIR / "static"
 for _d in (CONFIG_DIR, DATA_DIR, LOGS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-# Guard sys.stdout / sys.stderr under pythonw.exe
-if sys.stdout is None or sys.stderr is None:
-    _null_fp = open(os.devnull, "w", encoding="utf-8")
+def ensure_valid_stdio(logs_dir: Path) -> None:
+    """Protect pythonw.exe (where sys.stdout/sys.stderr are None) from crashing uvicorn/print."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        fp = open(logs_dir / "stdio.log", "a", encoding="utf-8", errors="replace")
+    except OSError:
+        fp = open(os.devnull, "w", encoding="utf-8")
     if sys.stdout is None:
-        sys.stdout = _null_fp
+        sys.stdout = fp
     if sys.stderr is None:
-        sys.stderr = _null_fp
+        sys.stderr = fp
+
+
+ensure_valid_stdio(LOGS_DIR)
 
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -123,7 +132,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
         pro_max_runtime_sec=int(cfg.get("pro_max_runtime_sec") or 1800),
     )
 
-    api = FastAPI(title=APP_TITLE, version="1.3.0")
+    api = FastAPI(title=APP_TITLE, version="1.3.1")
     api.state.adapter = adapter
     api.state.job_mgr = job_mgr
     api.state.config = cfg
@@ -146,7 +155,7 @@ def create_app(config_override: Optional[Dict[str, Any]] = None) -> FastAPI:
             "ok": True,
             "app": APP_ID,
             "title": APP_TITLE,
-            "version": "1.3.0",
+            "version": "1.3.1",
             "pid": os.getpid(),
             "port": RUNTIME_STATE["port"],
             "bridge": ad.health_check(),
@@ -722,7 +731,10 @@ def find_available_port(start_port: int = 18765, max_tries: int = 25) -> int:
     for offset in range(max_tries):
         port = start_port + offset
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("127.0.0.1", port))
                 return port
@@ -785,6 +797,7 @@ def run_tray_main_loop(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    ensure_valid_stdio(LOGS_DIR)
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--port", type=int, default=0, help="Override listen port")
     parser.add_argument("--no-browser", action="store_true", help="Run server without opening desktop GUI window")
@@ -810,7 +823,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     log_line(f"{APP_TITLE} 启动 (PID={os.getpid()}, URL={app_url})")
 
     server_thread = threading.Thread(
-        target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning"),
+        target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning", log_config=None),
         daemon=True,
     )
     server_thread.start()

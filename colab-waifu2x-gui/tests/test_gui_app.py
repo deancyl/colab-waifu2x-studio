@@ -542,6 +542,49 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
                 if hasattr(orig_adapter, "close"):
                     orig_adapter.close()
 
+    def test_windows_exclusive_port_probe_and_pythonw_stdio_guard(self) -> None:
+        import inspect
+        import os
+        import socket
+        import main as gui_main
+
+        # 1. ensure_valid_stdio redirects None stdout/stderr to logs/stdio.log
+        self.assertTrue(hasattr(gui_main, "ensure_valid_stdio"), "main.ensure_valid_stdio must exist")
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "logs"
+            orig_out, orig_err = sys.stdout, sys.stderr
+            opened_fp = None
+            try:
+                sys.stdout = None  # type: ignore[assignment]
+                sys.stderr = None  # type: ignore[assignment]
+                gui_main.ensure_valid_stdio(logs_dir)
+                self.assertIsNotNone(sys.stdout)
+                self.assertIsNotNone(sys.stderr)
+                opened_fp = sys.stdout
+                self.assertTrue((logs_dir / "stdio.log").is_file())
+            finally:
+                sys.stdout, sys.stderr = orig_out, orig_err
+                if opened_fp is not None and opened_fp not in (orig_out, orig_err):
+                    opened_fp.close()
+
+        # 2. find_available_port uses SO_EXCLUSIVEADDRUSE on Windows and skips occupied port
+        src_port = inspect.getsource(gui_main.find_available_port)
+        self.assertIn("SO_EXCLUSIVEADDRUSE", src_port)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(1)
+            busy_port = occupied.getsockname()[1]
+            chosen = gui_main.find_available_port(start_port=busy_port, max_tries=10)
+            self.assertNotEqual(chosen, busy_port)
+            self.assertGreater(chosen, busy_port)
+
+        # 3. main() calls ensure_valid_stdio and passes log_config=None to uvicorn.run
+        src_main = inspect.getsource(gui_main.main)
+        self.assertIn("ensure_valid_stdio", src_main)
+        self.assertIn("log_config=None", src_main)
+
 
 if __name__ == "__main__":
     unittest.main()
