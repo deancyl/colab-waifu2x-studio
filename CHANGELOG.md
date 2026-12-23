@@ -2,6 +2,25 @@
 
 All notable changes to **Colab Waifu2x Studio** are documented in this file.
 
+## [1.3.3] - 2026-12-24
+
+云端防卡死、防 C 盘/数据目录缓存膨胀与核心架构瘦身版：把云端脚本里所有可能卡死的子进程补齐硬超时，源头关掉 Edge 独立窗口偷偷下载几百 MB 组件缓存的行为并配好一键安全清理脚本，同时把 2,700+ 行巨型调度文件拆成清晰易维护的模块（零功能破坏、全量单测增至 36 项）。
+
+### 云端执行防卡死与排障更透明
+- **云端引擎所有子进程全量补齐硬超时（防卡死白烧算力）**：之前 `colab_waifu2x.py` 里有 6 处 `subprocess.run`（装 `spandrel`/`opencv`/`CodeFormer` 依赖、`git clone` SeedVR2、跑 SeedVR2 CLI 推理）没设 `timeout=`，一旦云端网络抖动假死会一直拖到外层 RPC 超时；现在统一收口到 `_run_subprocess_checked(cmd, timeout_sec, stage)`（依赖安装/克隆 `180s~300s`，SeedVR2 推理默认 `1800s` 可经 `WAIFU2X_SEEDVR2_TIMEOUT_SEC` 调整），超时立刻报出具体卡死阶段并触发外层 `finally` 自动释放 Pro 运行时。
+- **不再悄悄吞异常**：收敛 `routes_jobs.py`（账号套餐权威校验降级）与 `tray_helper.py`（`TaskbarCreated` 托盘自愈监听线程退出）两处静默 `except Exception: pass`，异常都会写入 `logs/app.log` 方便排障。
+
+### 独立窗口防缓存膨胀 + 一键安全瘦身
+- **从源头阻断 Edge 独立窗口偷偷下几百 MB 垃圾缓存**：`main.py` 的 `launch_edge_app()` 启动参数新增 `--disable-component-update` 与 `--disable-background-networking`，避免独立 `data/edge-profile/` 反复下载 `component_crx_cache`（~185 MB）和 `ProvenanceData/vti-b-p32-visual.quant.ort`（~169 MB）。
+- **新增安全缓存清理脚本（只清缓存、绝不动登录态）**：新增 `colab-waifu2x-gui/scripts/clean-cache.ps1`（默认 `-DryRun` 只看不删，加 `-Apply` 才执行），仅清理 6 个白名单可再生缓存目录（`component_crx_cache`、`ProvenanceData`、`Default\Cache`、`Default\Code Cache`、`BrowserMetrics`、`Crashpad`），内置登录态关键词硬守卫，绝不触碰 `Cookies`、`Network`、`Local Storage`、`Sessions*`、`Login Data`、`Preferences`、`Local State`；实测可一键释放约 **448 MB** 空间。
+
+### 核心架构模块化瘦身与测试护栏升级
+- **巨型核心模块无痛拆分（保持 100% 向后兼容）**：
+  - `job_manager.py`（2,774 行 → **1,759 行**，净减 1,015 行）：拆出 `job_store.py`（原子 JSON 读写、防 Zip-Slip 安全解压、文件名清洗、账号分片，并在 `job_manager.py` 顶层完整 re-export）与 `tile_wave_runner.py`（承载方案 C 动态 Tile 池、T4 竞速接管与本地无缝拼接，将原 487 行嵌套 `_worker` 拆平为独立方法）；
+  - `main.py`（884 行 → **563 行**，净减 321 行）：拆出 `routes_accounts.py`（账号/OAuth/Drive/算力接口）与 `routes_jobs.py`（任务提交/续传/冲突校验/产物读取），采用直接绑定 `FastAPI` 实例方式兼容 FastAPI 0.115~0.165+ 路由遍历语义；
+  - `colab_waifu2x.py` 保持单文件便于上传，将 `run_upscale_job()` 拆出 `_prepare_job_models()`、`_dispatch_single_image()`、`_finalize_job_artifacts()`；`app.js` 的 `init()` 拆出 `bindFormControls()` 与 `bindJobActionControls()`。
+- **代码洁癖与静态护栏**：清除 `main.py` / `tile_sharding.py` 未使用导入并补齐工具级 `.gitignore`；新增 4 条 TDD 自动化测试（AST 校验全仓零缺超时 `subprocess.run`、零未使用导入、Edge 防膨胀参数与 `clean-cache.ps1 -DryRun` 登录态保护），全量 `colab-waifu2x-gui` 单元测试提升至 **36 项全部通过**。
+
 ## [1.3.2] - 2026-12-18
 
 全面体验与稳定性大扫除：针对全仓代码做了一次深度体验与安全审计，修掉了 16 处容易在真实日常使用中踩坑的隐蔽问题（涵盖托盘退出真止费、多号抢卡唤醒、长任务日志防卡死、纯 Pro 首屏防撞墙、本地安全与进程池限流）。

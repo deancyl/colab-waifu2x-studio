@@ -1622,7 +1622,7 @@
   }
 
   // ---------- Init ----------
-  function init() {
+  function bindFormControls() {
     $("selModel").addEventListener("change", () => {
       state.activePreset = null;
       document.querySelectorAll(".preset-card").forEach((el) => el.classList.remove("active"));
@@ -1655,6 +1655,22 @@
         if ($("cliUpgradeBanner")) $("cliUpgradeBanner").hidden = true;
       });
     }
+    if ($("btnCheckDrive")) $("btnCheckDrive").addEventListener("click", () => checkDriveStatus(false));
+    if ($("btnAutoEnableDrive")) $("btnAutoEnableDrive").addEventListener("click", () => checkDriveStatus(true));
+    if ($("btnDriveRecheck")) $("btnDriveRecheck").addEventListener("click", () => checkDriveStatus(false));
+    if ($("btnDriveOpenTos")) {
+      $("btnDriveOpenTos").addEventListener("click", () => {
+        if (state.driveUrls.tos) window.open(state.driveUrls.tos, "_blank", "noopener");
+      });
+    }
+    if ($("btnDriveOpenApi")) {
+      $("btnDriveOpenApi").addEventListener("click", () => {
+        if (state.driveUrls.enable) window.open(state.driveUrls.enable, "_blank", "noopener");
+      });
+    }
+  }
+
+  function bindJobActionControls() {
     if ($("btnStopAllRuntimes")) {
       $("btnStopAllRuntimes").addEventListener("click", async () => {
         const ok = await showConfirmModal(
@@ -1669,19 +1685,6 @@
         } catch (e) {
           alert(`释放失败: ${e.message}`);
         }
-      });
-    }
-    if ($("btnCheckDrive")) $("btnCheckDrive").addEventListener("click", () => checkDriveStatus(false));
-    if ($("btnAutoEnableDrive")) $("btnAutoEnableDrive").addEventListener("click", () => checkDriveStatus(true));
-    if ($("btnDriveRecheck")) $("btnDriveRecheck").addEventListener("click", () => checkDriveStatus(false));
-    if ($("btnDriveOpenTos")) {
-      $("btnDriveOpenTos").addEventListener("click", () => {
-        if (state.driveUrls.tos) window.open(state.driveUrls.tos, "_blank", "noopener");
-      });
-    }
-    if ($("btnDriveOpenApi")) {
-      $("btnDriveOpenApi").addEventListener("click", () => {
-        if (state.driveUrls.enable) window.open(state.driveUrls.enable, "_blank", "noopener");
       });
     }
     if ($("btnRetryT4Now")) {
@@ -1730,6 +1733,11 @@
         } catch (_) {}
       });
     }
+  }
+
+  function init() {
+    bindFormControls();
+    bindJobActionControls();
 
     $("btnRefreshAccounts").addEventListener("click", () => loadAccounts(true));
     $("btnRefreshJobs").addEventListener("click", loadHistory);

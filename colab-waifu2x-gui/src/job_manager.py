@@ -13,146 +13,69 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from .bridge_adapter import BridgeAdapterError, ColabBridgeAdapter
+    from .job_store import (
+        SUPPORTED_IMAGE_EXTS,
+        _WIN_RESERVED_NAMES,
+        _probe_image_size,
+        _sanitize_zip_member,
+        atomic_write_json,
+        extract_bundle_safely,
+        safe_read_json,
+        sanitize_filename,
+        shard_items_across_accounts,
+    )
     from .tile_sharding import (
         DynamicTilePool,
         decide_tile_sharding_plan,
-        extract_tile_batch_zip,
         scan_existing_tile_indices,
-        stitch_item_tiles,
+    )
+    from .tile_wave_runner import (
+        TileWaveRunner,
+        format_exec_error,
+        parse_last_json_line,
+        resolve_local_output_name,
     )
 except (ImportError, ValueError):
     from bridge_adapter import BridgeAdapterError, ColabBridgeAdapter
+    from job_store import (
+        SUPPORTED_IMAGE_EXTS,
+        _WIN_RESERVED_NAMES,
+        _probe_image_size,
+        _sanitize_zip_member,
+        atomic_write_json,
+        extract_bundle_safely,
+        safe_read_json,
+        sanitize_filename,
+        shard_items_across_accounts,
+    )
     from tile_sharding import (
         DynamicTilePool,
         decide_tile_sharding_plan,
-        extract_tile_batch_zip,
         scan_existing_tile_indices,
-        stitch_item_tiles,
+    )
+    from tile_wave_runner import (
+        TileWaveRunner,
+        format_exec_error,
+        parse_last_json_line,
+        resolve_local_output_name,
     )
 
-SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
-_WIN_RESERVED_NAMES = {
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
-
-
-def sanitize_filename(name: str, fallback: str = "image.png") -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (name or "").strip()).strip(". ")
-    if not cleaned:
-        cleaned = fallback
-    stem_upper = Path(cleaned).stem.upper()
-    if stem_upper in _WIN_RESERVED_NAMES:
-        cleaned = f"_{cleaned}"
-    return cleaned
-
-
-def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-        os.replace(tmp, path)
-    finally:
-        with contextlib.suppress(OSError):
-            if tmp.exists():
-                tmp.unlink()
-
-
-def safe_read_json(path: Path) -> Optional[Dict[str, Any]]:
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        backup = path.with_suffix(path.suffix + ".corrupted")
-        with contextlib.suppress(OSError):
-            if not backup.exists():
-                shutil.copy2(path, backup)
-        return None
-
-
-def _sanitize_zip_member(raw_name: str) -> Path:
-    norm = raw_name.replace("\\", "/")
-    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
-        raise ValueError(f"Unsafe absolute path in zip: {raw_name!r}")
-    parts: List[str] = []
-    for seg in norm.split("/"):
-        if not seg or seg == ".":
-            continue
-        if seg == "..":
-            raise ValueError(f"Path traversal blocked in zip: {raw_name!r}")
-        cleaned = sanitize_filename(seg, fallback="file")
-        parts.append(cleaned)
-    if not parts:
-        raise ValueError(f"Empty zip member: {raw_name!r}")
-    return Path(*parts)
-
-
-def extract_bundle_safely(bundle_zip: Path, dest_dir: Path) -> Tuple[List[Path], Optional[Dict[str, Any]]]:
-    """Extract output images and manifest.json safely from waifu2x_bundle.zip."""
-    dest_root = dest_dir.resolve()
-    dest_root.mkdir(parents=True, exist_ok=True)
-    extracted_images: List[Path] = []
-    manifest_data: Optional[Dict[str, Any]] = None
-
-    with zipfile.ZipFile(bundle_zip, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            rel = _sanitize_zip_member(info.filename)
-            target = (dest_root / rel.name).resolve()
-            if not target.is_relative_to(dest_root):
-                raise ValueError(f"Zip-Slip target escape blocked: {info.filename!r}")
-            if target.name.lower() == "manifest.json":
-                with zf.open(info, "r") as src_fh:
-                    raw = src_fh.read().decode("utf-8-sig", errors="replace")
-                    with contextlib.suppress(Exception):
-                        cand = json.loads(raw)
-                        if isinstance(cand, dict):
-                            manifest_data = cand
-                continue
-            if target.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
-                continue
-            if target.is_file() and target.stat().st_size > 0:
-                extracted_images.append(target)
-                continue
-            with zf.open(info, "r") as src_fh, open(target, "wb") as dst_fh:
-                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
-            extracted_images.append(target)
-    return extracted_images, manifest_data
-
-
-def shard_items_across_accounts(items: Sequence[Dict[str, Any]], accounts: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
-    """Distribute images evenly across selected Colab accounts while preserving order."""
-    clean_accounts = [a for a in accounts if str(a).strip()]
-    if not clean_accounts or not items:
-        return {}
-    used_accounts = clean_accounts[: len(items)]
-    shards: Dict[str, List[Dict[str, Any]]] = {acc: [] for acc in used_accounts}
-    for idx, item in enumerate(items):
-        acc = used_accounts[idx % len(used_accounts)]
-        shards[acc].append(item)
-    return shards
-
-
-def _probe_image_size(path: Path) -> List[int]:
-    try:
-        from PIL import Image, ImageOps
-
-        with Image.open(path) as im:
-            im_fixed = ImageOps.exif_transpose(im)
-            return [int(im_fixed.size[0]), int(im_fixed.size[1])]
-    except Exception:
-        return [0, 0]
+__all__ = [
+    "SUPPORTED_IMAGE_EXTS",
+    "_WIN_RESERVED_NAMES",
+    "sanitize_filename",
+    "atomic_write_json",
+    "safe_read_json",
+    "_sanitize_zip_member",
+    "extract_bundle_safely",
+    "shard_items_across_accounts",
+    "_probe_image_size",
+    "Waifu2xJobManager",
+]
 
 
 class Waifu2xJobManager:
@@ -1735,68 +1658,19 @@ class Waifu2xJobManager:
                         reason = "Pro 防漏费策略" if is_pro else "未开启热保留"
                         _log(f"已自动释放运行时 {session_name} ({reason})。")
 
-    # ---------- Approach C: Distributed Dynamic Tile Pool + Heterogeneous T4 Race ----------
+    # ---------- Approach C: Distributed Dynamic Tile Pool + Heterogeneous T4 Race (delegated to TileWaveRunner) ----------
 
     @staticmethod
     def _parse_last_json_line(stdout: str) -> Dict[str, Any]:
-        for line in reversed((stdout or "").splitlines()):
-            line_s = line.strip()
-            if line_s.startswith("{") and line_s.endswith("}"):
-                with contextlib.suppress(json.JSONDecodeError):
-                    cand = json.loads(line_s)
-                    if isinstance(cand, dict):
-                        return cand
-        return {}
+        return parse_last_json_line(stdout)
 
     @staticmethod
     def _format_exec_error(res: Dict[str, Any], fallback: str) -> str:
-        err_obj = res.get("error")
-        if isinstance(err_obj, dict):
-            ename = str(err_obj.get("ename") or "").strip()
-            evalue = str(err_obj.get("evalue") or "").strip()
-            if ename or evalue:
-                return f"{ename}: {evalue}".strip(": ")
-        elif err_obj:
-            return str(err_obj)
-        stderr = str(res.get("stderr") or "").strip()
-        if stderr:
-            return stderr[-500:]
-        stdout = str(res.get("stdout") or "").strip()
-        if stdout:
-            return stdout[-500:]
-        return fallback
+        return format_exec_error(res, fallback)
 
     @staticmethod
     def _resolve_local_output_name(src_name: str, options: Dict[str, Any], native_scale: int) -> Tuple[str, str]:
-        fmt = str(options.get("output_format") or "png").strip().lower()
-        src_p = Path(src_name)
-        if fmt == "keep":
-            ext_in = src_p.suffix.lower()
-            if ext_in in {".jpg", ".jpeg"}:
-                fmt, ext = "jpg", ".jpg"
-            elif ext_in == ".webp":
-                fmt, ext = "webp", ".webp"
-            else:
-                fmt, ext = "png", ".png"
-        elif fmt in {"jpg", "jpeg"}:
-            fmt, ext = "jpg", ".jpg"
-        elif fmt == "webp":
-            fmt, ext = "webp", ".webp"
-        else:
-            fmt, ext = "png", ".png"
-
-        raw_os = str(options.get("out_scale") or "").strip()
-        eff_tag = ""
-        if raw_os:
-            with contextlib.suppress(ValueError):
-                val = float(raw_os)
-                if val > 0:
-                    eff_tag = f"{val:g}x"
-        if not eff_tag:
-            eff_tag = f"{max(1, int(native_scale))}x"
-        model_tag = sanitize_filename(str(options.get("model") or "sr"), fallback="sr")[:24]
-        stem = sanitize_filename(src_p.stem, fallback="image")
-        return f"{stem}_{model_tag}_{eff_tag}{ext}", fmt
+        return resolve_local_output_name(src_name, options, native_scale)
 
     def _stitch_and_finalize_item(
         self,
@@ -1811,160 +1685,17 @@ class Waifu2xJobManager:
         per_account_tiles: Dict[str, int],
         t_job_start: float,
     ) -> None:
-        """Stitch all completed tiles for one image, run optional whole-image face restore, and back up to Drive."""
-        with self._lock:
-            job = self._jobs[job_id]
-            opts = dict(job.get("options") or {})
-            out_dir = Path(str(job.get("output_dir") or (self.jobs_dir / job_id / "output")))
-            st_map = job.get("shards") or {}
-            if trigger_account in st_map:
-                st_map[trigger_account]["stage"] = "stitching"
-                self._save_job(job)
-
-        item_name = str(item_info["name"])
-        src_path = Path(str(item_info["local_path"])).resolve()
-        tiles_dir = Path(str(item_info["tiles_dir"])).resolve()
-
-        out_name, fmt = self._resolve_local_output_name(item_name, opts, native_scale)
-        dest_path = out_dir / out_name
-
-        raw_os = str(opts.get("out_scale") or "").strip()
-        out_scale_val: Optional[float] = None
-        if raw_os:
-            with contextlib.suppress(ValueError):
-                v = float(raw_os)
-                if v > 0:
-                    out_scale_val = v
-
-        meta = stitch_item_tiles(
-            src_image_path=src_path,
-            item_tiles_dir=tiles_dir,
-            dest_path=dest_path,
-            tile_size=int(tile_size),
-            native_scale=max(1, int(native_scale)),
-            out_scale=out_scale_val,
-            max_out_edge=int(opts.get("max_out_edge") if opts.get("max_out_edge") is not None else 8192),
-            alpha_mode=str(opts.get("alpha_mode") or "lanczos"),
-            output_format=fmt,
-            quality=int(opts.get("quality") or 95),
+        TileWaveRunner(self).stitch_and_finalize_item(
+            job_id=job_id,
+            item_info=item_info,
+            tile_size=tile_size,
+            native_scale=native_scale,
+            trigger_account=trigger_account,
+            warm_session_name=warm_session_name,
+            warm_gpu=warm_gpu,
+            per_account_tiles=per_account_tiles,
+            t_job_start=t_job_start,
         )
-
-        # Optional whole-image Face Restoration on an already-warm Colab node (never splits faces across tiles!)
-        face_mode = str(opts.get("face_restore") or "none").strip().lower()
-        if face_mode in {"gfpgan", "codeformer"} and warm_session_name:
-            with self._lock:
-                st = self._jobs[job_id]["shards"].get(trigger_account)
-                if st:
-                    st["stage"] = "face_restoring"
-                self._append_log_locked(
-                    self._jobs[job_id],
-                    f"[{trigger_account}] ✨ 全图拼接完成，正在热节点执行 {face_mode.upper()} 整图人像精修...",
-                )
-                self._save_job(self._jobs[job_id])
-            try:
-                remote_in = f"content/waifu2x_out/{job_id}_face/in_{dest_path.name}"
-                remote_out = f"content/waifu2x_out/{job_id}_face/out_{dest_path.name}"
-                self.adapter.upload_file(
-                    account=trigger_account,
-                    session_name=warm_session_name,
-                    local_path=str(dest_path),
-                    remote_path=remote_in,
-                )
-                face_code = (
-                    "import importlib.util, json, os\n"
-                    "_p = '/content/waifu2x_bin/colab_waifu2x.py'\n"
-                    "_sig = (os.path.getsize(_p), os.path.getmtime(_p))\n"
-                    "if globals().get('_colab_waifu2x_sig') != _sig or '_colab_waifu2x_mod' not in globals():\n"
-                    "    _sp = importlib.util.spec_from_file_location('colab_waifu2x_rt', _p)\n"
-                    "    _m = importlib.util.module_from_spec(_sp)\n"
-                    "    _sp.loader.exec_module(_m)\n"
-                    "    _colab_waifu2x_mod = _m\n"
-                    "    _colab_waifu2x_sig = _sig\n"
-                    f"_res = _colab_waifu2x_mod.run_face_restore_file(image_path='/{remote_in}', out_path='/{remote_out}', "
-                    f"face_restore={face_mode!r}, face_fidelity={float(opts.get('face_fidelity') or 0.7)!r}, "
-                    f"device={'cuda' if warm_gpu else 'cpu'!r}, output_format={fmt!r}, quality={int(opts.get('quality') or 95)!r})\n"
-                    "print(json.dumps(_res, ensure_ascii=False))\n"
-                )
-                f_res = self.adapter.exec_code(
-                    account=trigger_account,
-                    session_name=warm_session_name,
-                    code=face_code,
-                    gpu=warm_gpu,
-                    timeout_sec=480.0,
-                )
-                f_data = self._parse_last_json_line(str(f_res.get("stdout") or ""))
-                if f_data.get("ok"):
-                    self.adapter.download_file(
-                        account=trigger_account,
-                        session_name=warm_session_name,
-                        remote_path=remote_out,
-                        local_path=str(dest_path),
-                    )
-                    meta["faces_restored"] = int(f_data.get("faces_restored") or 0)
-                    with self._lock:
-                        self._append_log_locked(
-                            self._jobs[job_id],
-                            f"[{trigger_account}] ✨ 人像精修完成（修复 {meta['faces_restored']} 张人脸，耗时 {f_data.get('elapsed_sec')}s）。",
-                        )
-                        self._save_job(self._jobs[job_id])
-                else:
-                    err_txt = self._format_exec_error(f_res, "人像精修未返回有效结果")
-                    with self._lock:
-                        self._append_log_locked(
-                            self._jobs[job_id],
-                            f"[{trigger_account}] ⚠️ 整图人像精修跳过（保留已拼接高清图）: {err_txt}",
-                        )
-                        self._save_job(self._jobs[job_id])
-            except Exception as face_exc:
-                with self._lock:
-                    self._append_log_locked(
-                        self._jobs[job_id],
-                        f"[{trigger_account}] ⚠️ 整图人像精修跳过（保留已拼接高清图）: {face_exc}",
-                    )
-                    self._save_job(self._jobs[job_id])
-
-        # Best-effort Google Drive backup of the stitched result
-        drive_file_id: Optional[str] = None
-        if bool(opts.get("drive_backup", True)):
-            with self._lock:
-                shards_copy = dict(self._jobs[job_id].get("shards") or {})
-            for acc_cand, st_cand in shards_copy.items():
-                fid = str(st_cand.get("drive_folder_id") or "").strip()
-                qproj = str(st_cand.get("drive_quota_project") or "").strip()
-                if fid:
-                    mime_map = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
-                    with contextlib.suppress(Exception):
-                        up = self.adapter.drive_upload_file(
-                            account=acc_cand,
-                            folder_id=fid,
-                            local_path=str(dest_path),
-                            quota_project=qproj,
-                            mime_type=mime_map.get(fmt, "application/octet-stream"),
-                        )
-                        if up.get("ok") and up.get("file_id"):
-                            drive_file_id = str(up["file_id"])
-                            break
-
-        contributors = [f"{a}({n}块)" for a, n in sorted(per_account_tiles.items(), key=lambda kv: -kv[1]) if n > 0]
-        acc_label = "+".join(contributors) if contributors else trigger_account
-        meta["elapsed_sec"] = round(time.perf_counter() - t_job_start, 2)
-
-        with self._lock:
-            self._record_output_locked(
-                self._jobs[job_id],
-                account=acc_label,
-                out_path=dest_path,
-                input_name=item_name,
-                meta=meta,
-                drive_file_id=drive_file_id,
-                source_label="distributed_tiles",
-            )
-            self._append_log_locked(
-                self._jobs[job_id],
-                f"🧩 零接缝拼接完成：{dest_path.name} ({meta['dst_size'][0]}×{meta['dst_size'][1]}，"
-                f"共 {meta['total_tiles']} 块 · 贡献分布: {acc_label})。",
-            )
-            self._save_job(self._jobs[job_id])
 
     def _run_t4_winner_takeover(
         self,
@@ -1976,165 +1707,14 @@ class Waifu2xJobManager:
         cancel_ev: threading.Event,
         pool: DynamicTilePool,
     ) -> None:
-        """Execute all unfinished images directly on the winning T4 GPU runtime and cancel CPU tiles."""
-        with self._lock:
-            job = self._jobs[job_id]
-            opts = dict(job["options"])
-            shard_info = dict(job["shards"][account])
-            shard_tier = str(shard_info.get("tier") or "free").lower()
-            custom_weight_local = job.get("custom_weight_local")
-            pending_items = [
-                it for it in items
-                if next((x.get("status") for x in job["inputs"] if x["name"] == it["name"]), "pending") != "done"
-            ]
-
-        if not pending_items:
-            return
-
-        is_pro = shard_tier in {"pro", "pro+", "pro_plus"}
-        job_dir = self.jobs_dir / job_id
-        remote_job = f"{job_id}_{account}_t4win"
-        remote_in_base = f"content/waifu2x_in/{remote_job}"
-        remote_out_base = f"content/waifu2x_out/{remote_job}"
-        remote_script = "content/waifu2x_bin/colab_waifu2x.py"
-
-        with self._lock:
-            st = self._jobs[job_id]["shards"][account]
-            st.update(
-                session_name=session_name,
-                gpu="T4",
-                remote_job=remote_job,
-                remote_out_base=remote_out_base,
-                actual_hardware="T4 GPU (胜出接管)",
-                stage="uploading",
-            )
-            tp = self._jobs[job_id].get("tile_progress")
-            if isinstance(tp, dict):
-                tp["mode"] = "t4_winner"
-                tp["t4_winner"] = account
-            self._save_job(self._jobs[job_id])
-
-        # Prepare Drive backup if enabled
-        drive_token = ""
-        drive_folder_id = str(shard_info.get("drive_folder_id") or "")
-        drive_quota_proj = str(shard_info.get("drive_quota_project") or "")
-        if bool(opts.get("drive_backup", True)):
-            with contextlib.suppress(Exception):
-                drv = self.adapter.drive_prepare_job_folder(
-                    account=account,
-                    job_id=job_id,
-                    quota_project=drive_quota_proj,
-                )
-                if drv.get("ok") and drv.get("folder_id"):
-                    drive_folder_id = str(drv["folder_id"])
-                    drive_quota_proj = str(drv.get("quota_project") or "")
-                    drive_token = str(drv.get("access_token") or "")
-                    with self._lock:
-                        self._jobs[job_id]["shards"][account].update(
-                            drive_folder_id=drive_folder_id,
-                            drive_folder_url=str(drv.get("folder_url") or ""),
-                            drive_quota_project=drive_quota_proj,
-                        )
-                        self._save_job(self._jobs[job_id])
-
-        self.adapter.upload_file(
-            account=account,
-            session_name=session_name,
-            local_path=str(self.adapter.engine_script),
-            remote_path=remote_script,
-        )
-
-        if len(pending_items) == 1:
-            up_local = pending_items[0]["local_path"]
-            remote_in = f"{remote_in_base}/{pending_items[0]['name']}"
-        else:
-            shard_zip = job_dir / f"shard_{remote_job}.zip"
-            with zipfile.ZipFile(shard_zip, "w", compression=zipfile.ZIP_STORED) as zf:
-                for it in pending_items:
-                    zf.write(it["local_path"], arcname=it["name"])
-            up_local = str(shard_zip)
-            remote_in = f"{remote_in_base}/inputs.zip"
-
-        self.adapter.upload_file(
-            account=account,
-            session_name=session_name,
-            local_path=up_local,
-            remote_path=remote_in,
-        )
-
-        model_val = str(opts.get("model") or "realesr-animevideov3").strip()
-        model_url = str(opts.get("model_url") or "").strip()
-        if custom_weight_local and Path(custom_weight_local).is_file():
-            w_name = Path(custom_weight_local).name
-            remote_w = f"content/waifu2x_models/{w_name}"
-            self.adapter.upload_file(
-                account=account,
-                session_name=session_name,
-                local_path=custom_weight_local,
-                remote_path=remote_w,
-            )
-            model_val = f"/{remote_w}"
-            model_url = ""
-
-        env_map: Dict[str, str] = {
-            "WAIFU2X_MODE": "start",
-            "WAIFU2X_DEVICE": "cuda",
-            "WAIFU2X_MODEL": model_val,
-            "WAIFU2X_MODEL_URL": model_url,
-            "WAIFU2X_OUT_SCALE": str(opts.get("out_scale") or ""),
-            "WAIFU2X_DENOISE": "1" if opts.get("denoise") else "0",
-            "WAIFU2X_FACE_RESTORE": str(opts.get("face_restore") or "none"),
-            "WAIFU2X_FACE_FIDELITY": str(opts.get("face_fidelity") if opts.get("face_fidelity") is not None else 0.7),
-            "WAIFU2X_TILE_SIZE": str(opts.get("tile_size") if opts.get("tile_size") not in (None, "") else "auto"),
-            "WAIFU2X_TILE_PAD": str(opts.get("tile_pad") if opts.get("tile_pad") not in (None, "") else "auto"),
-            "WAIFU2X_TILE_BATCH": str(opts.get("tile_batch") if opts.get("tile_batch") not in (None, "") else "auto"),
-            "WAIFU2X_CPU_OPT": str(opts.get("cpu_opt") or "auto"),
-            "WAIFU2X_ALPHA_MODE": str(opts.get("alpha_mode") or "lanczos"),
-            "WAIFU2X_OUTPUT_FORMAT": str(opts.get("output_format") or "png"),
-            "WAIFU2X_QUALITY": str(opts.get("quality") or 95),
-            "WAIFU2X_MAX_OUT_EDGE": str(opts.get("max_out_edge") if opts.get("max_out_edge") is not None else 8192),
-            "WAIFU2X_INPUT": f"/{remote_in}",
-            "WAIFU2X_OUT_DIR": f"/{remote_out_base}",
-            "WAIFU2X_SCRIPT_PATH": f"/{remote_script}",
-            "WAIFU2X_DRIVE_TOKEN": drive_token,
-            "WAIFU2X_DRIVE_FOLDER_ID": drive_folder_id,
-            "WAIFU2X_DRIVE_QUOTA_PROJECT": drive_quota_proj,
-        }
-        if is_pro:
-            env_map["WAIFU2X_MAX_RUNTIME_SEC"] = str(self.pro_max_runtime_sec)
-
-        start_res = self.adapter.exec_file(
-            account=account,
-            session_name=session_name,
-            local_path=str(self.adapter.engine_script),
-            env=env_map,
-            gpu="T4",
-            timeout_sec=120.0,
-        )
-        if not start_res.get("ok", True):
-            raise BridgeAdapterError(self._format_exec_error(start_res, "T4 接管启动失败"))
-
-        self._poll_and_collect_shard(
+        TileWaveRunner(self).run_t4_winner_takeover(
             job_id=job_id,
             account=account,
             session_name=session_name,
-            gpu_arg="T4",
-            remote_out_base=remote_out_base,
-            items=pending_items,
+            items=items,
             cancel_ev=cancel_ev,
-            attach_mode=False,
+            pool=pool,
         )
-        for it in pending_items:
-            pool.cancel_item(it["name"])
-        snap = pool.snapshot(active_workers=1)
-        with self._lock:
-            tp = self._jobs[job_id].get("tile_progress")
-            if isinstance(tp, dict):
-                tp["completed_tiles"] = snap["completed_tiles"]
-                tp["total_tiles"] = snap["total_tiles"]
-                tp["eta_sec"] = 0.0
-            self._recompute_progress_locked(self._jobs[job_id])
-            self._save_job(self._jobs[job_id])
 
     def _run_distributed_job_thread(
         self,
@@ -2169,606 +1749,11 @@ class Waifu2xJobManager:
         cancel_ev: threading.Event,
         force_cpu: bool = False,
     ) -> List[str]:
-        """Execute Approach C: concurrent T4 GPU race + staggered warm-kernel CPU dynamic tile work-stealing."""
-        t_wave_start = time.perf_counter()
-        job_dir = self.jobs_dir / job_id
-        tiles_root = job_dir / "tiles"
-        pool = DynamicTilePool(tile_plan["items_plan"], tiles_root)
-
-        with self._lock:
-            job = self._jobs[job_id]
-            opts = dict(job.get("options") or {})
-            custom_weight_local = job.get("custom_weight_local")
-            tiers = dict(job.get("account_tiers") or {})
-
-        device = "cpu" if force_cpu else str(opts.get("device") or "auto_t4").strip().lower()
-        race_only = bool(tile_plan.get("race_only"))
-        try_t4 = device in {"auto_t4", "t4"}
-        allow_cpu_fallback = (not race_only) and ((device == "auto_t4") or force_cpu)
-        keep_free_warm = bool(opts.get("keep_free_warm", True))
-        drive_backup = bool(opts.get("drive_backup", True))
-        tile_size = int(tile_plan["tile_size"])
-        tile_pad = int(tile_plan["tile_pad"])
-        micro_batch_size = max(1, int(tile_plan.get("micro_batch_size") or 1))
-
-        scale_lock = threading.Lock()
-        native_scale_box = {"scale": int(tile_plan.get("scale_hint") or 0)}
-
-        race_lock = threading.Lock()
-        t4_winner_box: Dict[str, Any] = {"account": None, "failed": False}
-        t4_winner_ev = threading.Event()
-
-        active_cpu_lock = threading.Lock()
-        active_cpu_workers: set = set()
-        errors_lock = threading.Lock()
-        errors: List[str] = []
-
-        # Stitch any item that already had 100% tiles cached on disk from a previous interrupted run
-        for ready_name in pool.pop_ready_to_stitch_items():
-            if native_scale_box["scale"] > 0:
-                self._stitch_and_finalize_item(
-                    job_id=job_id,
-                    item_info=pool.get_item_info(ready_name),
-                    tile_size=tile_size,
-                    native_scale=native_scale_box["scale"],
-                    trigger_account=accounts[0],
-                    warm_session_name=None,
-                    warm_gpu=None,
-                    per_account_tiles={},
-                    t_job_start=t_wave_start,
-                )
-
-        if pool.is_all_done():
-            return []
-
-        def _update_global_progress() -> None:
-            with active_cpu_lock:
-                n_act = max(1, len(active_cpu_workers))
-            snap = pool.snapshot(active_workers=n_act)
-            with self._lock:
-                j = self._jobs[job_id]
-                tp = j.get("tile_progress")
-                if not isinstance(tp, dict):
-                    tp = {}
-                    j["tile_progress"] = tp
-                tp["completed_tiles"] = snap["completed_tiles"]
-                tp["total_tiles"] = snap["total_tiles"]
-                tp["eta_sec"] = snap["eta_sec"]
-                if not t4_winner_ev.is_set():
-                    tp["mode"] = "cpu_tile_pool"
-                for a_name, st in (j.get("shards") or {}).items():
-                    if st.get("stage") in {"tile_computing", "loading_tile_worker", "stitching"}:
-                        st["current_tile"] = snap["completed_tiles"]
-                        st["total_tiles"] = snap["total_tiles"]
-                        st["tiles_contributed"] = int(snap["per_account"].get(a_name, 0))
-                        st["progress_pct"] = snap["progress_pct"]
-                        st["eta_sec"] = snap["eta_sec"]
-                self._recompute_progress_locked(j)
-                self._save_job(j)
-
-        def _worker(account: str) -> None:
-            tier = str(tiers.get(account, "free")).lower()
-            is_pro = tier in {"pro", "pro+", "pro_plus"}
-            session_name = "waifu2x-t4-task" if try_t4 else self.default_session_name
-            gpu_arg: Optional[str] = "T4" if try_t4 else None
-            created_or_used = False
-            won_t4 = False
-
-            def _set_shard(**kwargs: Any) -> None:
-                with self._lock:
-                    st = self._jobs[job_id]["shards"].setdefault(account, {"account": account})
-                    st.update(kwargs)
-                    self._recompute_progress_locked(self._jobs[job_id])
-                    self._save_job(self._jobs[job_id])
-
-            def _log(msg: str) -> None:
-                with self._lock:
-                    self._append_log_locked(self._jobs[job_id], f"[{account}] {msg}")
-                    self._save_job(self._jobs[job_id])
-
-            try:
-                if cancel_ev.is_set() or self._stop_all.is_set():
-                    _set_shard(state="cancelled", stage="cancelled")
-                    return
-                if t4_winner_ev.is_set():
-                    _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                    _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 GPU T4 接管整图，本节点跳过分配省资源。")
-                    return
-
-                # 0. Optional Drive folder prep (best-effort; used for saving final stitched image)
-                if drive_backup:
-                    with contextlib.suppress(Exception):
-                        with self._lock:
-                            prev_st = dict(self._jobs[job_id]["shards"].get(account) or {})
-                        drv = self.adapter.drive_prepare_job_folder(
-                            account=account,
-                            job_id=job_id,
-                            quota_project=str(prev_st.get("drive_quota_project") or ""),
-                        )
-                        if drv.get("ok") and drv.get("folder_id"):
-                            _set_shard(
-                                drive_folder_id=str(drv["folder_id"]),
-                                drive_folder_url=str(drv.get("folder_url") or ""),
-                                drive_quota_project=str(drv.get("quota_project") or ""),
-                            )
-                        elif drv.get("message"):
-                            _log(f"ℹ️ {drv['message']}")
-
-                # 1. Runtime provisioning & T4 Race
-                _set_shard(state="running", stage="racing_t4" if try_t4 else "preparing_runtime")
-                rt_res = self.adapter.list_runtimes(account=account, sync_remote=True)
-                runtimes = rt_res.get("runtimes") if isinstance(rt_res, dict) else []
-
-                def _has_warm(sess: str) -> bool:
-                    return any(
-                        isinstance(r, dict)
-                        and str(r.get("session_name") or "") == sess
-                        and str(r.get("account") or "") == account
-                        for r in (runtimes or [])
-                    )
-
-                if try_t4:
-                    _log("🏁 参与多账号 GPU T4 竞速探测...")
-                    t4_acquired = False
-                    if _has_warm("waifu2x-t4-task"):
-                        t4_acquired = True
-                        created_or_used = True
-                        _log("命中存活 T4 热实例！")
-                    else:
-                        wait_for_t4 = bool(opts.get("wait_for_t4", False))
-                        wait_timeout_sec = max(1.0, float(opts.get("wait_t4_timeout_sec") or 1800.0))
-                        wait_interval_sec = max(0.02, float(opts.get("wait_t4_interval_sec") or 60.0))
-                        wait_started = time.monotonic()
-                        wait_deadline = wait_started + wait_timeout_sec
-                        wait_attempt = 0
-                        while True:
-                            wait_attempt += 1
-                            if cancel_ev.is_set() or self._stop_all.is_set():
-                                _set_shard(state="cancelled", stage="cancelled")
-                                return
-                            if t4_winner_ev.is_set():
-                                _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                                return
-                            try:
-                                self.adapter.create_runtime(account=account, session_name="waifu2x-t4-task", gpu="T4")
-                                t4_acquired = True
-                                created_or_used = True
-                                break
-                            except BridgeAdapterError as rt_exc:
-                                err_low = f"{rt_exc.code} {rt_exc}".lower()
-                                is_auth_err = any(tok in err_low for tok in ("401", "invalid_grant", "unauthorized", "token expired"))
-                                if allow_cpu_fallback and not is_auth_err:
-                                    if t4_winner_ev.is_set():
-                                        _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                                        _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4，本节点不再申请 CPU。")
-                                        return
-                                    reason_tag = "代理/网络波动" if any(k in err_low for k in ("proxy", "remote", "connection", "timeout")) else "503/配额冷却"
-                                    _log(f"⚡ T4 竞速未命中（{reason_tag}），自动切入多账号纯 CPU 动态 Tile 任务池...")
-                                    gpu_arg = None
-                                    session_name = self.default_session_name
-                                    _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (T4降级·拆块)")
-                                    break
-                                if wait_for_t4 and (not is_auth_err) and time.monotonic() < wait_deadline:
-                                    fb_ev = self._get_fallback_event(job_id)
-                                    seen_retry_seq = self._get_retry_seq(job_id)
-                                    if fb_ev.is_set() and (not race_only):
-                                        _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切入多账号纯 CPU 动态 Tile 任务池...")
-                                        gpu_arg = None
-                                        session_name = self.default_session_name
-                                        _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (用户切CPU·拆块)")
-                                        break
-                                    if t4_winner_ev.is_set():
-                                        _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                                        _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4，本节点结束排队让位。")
-                                        return
-                                    elapsed_s = int(time.monotonic() - wait_started)
-                                    _set_shard(
-                                        stage="waiting_t4_queue",
-                                        actual_hardware="等待 T4 排队 (0 CCU)",
-                                        current_item=f"暂无空闲 T4 · 第 {wait_attempt} 轮 · 已等 {elapsed_s}s",
-                                    )
-                                    _log(f"⏳ 暂无空闲 T4，低频排队等待中（第 {wait_attempt} 轮 · 已等 {elapsed_s}s · 0 CCU 消耗）...")
-                                    slice_end = min(wait_deadline, time.monotonic() + wait_interval_sec)
-                                    switched_cpu = False
-                                    while time.monotonic() < slice_end:
-                                        if cancel_ev.is_set() or self._stop_all.is_set():
-                                            _set_shard(state="cancelled", stage="cancelled")
-                                            return
-                                        if t4_winner_ev.is_set():
-                                            _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                                            return
-                                        if fb_ev.is_set() and (not race_only):
-                                            switched_cpu = True
-                                            break
-                                        if self._get_retry_seq(job_id) > seen_retry_seq:
-                                            break
-                                        cancel_ev.wait(min(0.2, max(0.01, slice_end - time.monotonic())))
-                                    if switched_cpu:
-                                        _log("⚡ 收到立即切 CPU 指令，退出 T4 排队并切入多账号纯 CPU 动态 Tile 任务池...")
-                                        gpu_arg = None
-                                        session_name = self.default_session_name
-                                        _set_shard(session_name=session_name, gpu=None, actual_hardware="CPU (用户切CPU·拆块)")
-                                        break
-                                    continue
-                                if race_only:
-                                    if t4_winner_ev.is_set():
-                                        _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                                        _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 T4 接管 SeedVR2，本节点让位。")
-                                        return
-                                    raise BridgeAdapterError(
-                                        "SeedVR2 3B 需要 T4 GPU；本账号暂未抢到 T4（503/冷却），已拦截不降级至 12.7GB 免费 CPU。",
-                                        code="SEEDVR2_NEEDS_GPU",
-                                    ) from rt_exc
-                                raise
-
-                    if t4_acquired:
-                        with race_lock:
-                            if t4_winner_box["account"] is None:
-                                t4_winner_box["account"] = account
-                                won_t4 = True
-                                t4_winner_ev.set()
-                        if won_t4:
-                            _log("🏆 竞速胜出！已抢到 GPU T4，将直接高速接管整图，其他纯 CPU 节点自动让位。")
-                            try:
-                                self._run_t4_winner_takeover(
-                                    job_id=job_id,
-                                    account=account,
-                                    session_name="waifu2x-t4-task",
-                                    items=items,
-                                    cancel_ev=cancel_ev,
-                                    pool=pool,
-                                )
-                                return
-                            except Exception as t4_exc:
-                                with race_lock:
-                                    t4_winner_box["failed"] = True
-                                    t4_winner_box["account"] = None
-                                t4_winner_ev.clear()
-                                _set_shard(state="error", stage="error", error=f"T4 接管失败: {t4_exc}")
-                                _log(f"⚠️ T4 胜出节点意外中断，将自动切换纯 CPU 多账号兜底继续: {t4_exc}")
-                                raise
-                        else:
-                            _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                            _log(f"⚡ 节点 {t4_winner_box['account']} 已抢先接管 T4，本节点自动让位并释放多余 T4 配额。")
-                            with contextlib.suppress(Exception):
-                                self.adapter.stop_runtime(account=account, session_name="waifu2x-t4-task")
-                            created_or_used = False
-                            return
-
-                def _should_exit_early() -> bool:
-                    if t4_winner_ev.is_set():
-                        _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                        return True
-                    if cancel_ev.is_set() or self._stop_all.is_set():
-                        _set_shard(state="cancelled", stage="cancelled")
-                        return True
-                    if pool.is_all_done():
-                        snap_now = pool.snapshot(active_workers=1)
-                        contrib = int(snap_now["per_account"].get(account, 0))
-                        _set_shard(
-                            state="done",
-                            stage="done",
-                            tiles_contributed=contrib,
-                            progress_pct=100.0,
-                            eta_sec=0.0,
-                        )
-                        return True
-                    return False
-
-                # CPU Tile Worker Path (either pure CPU mode or all/this account fell back from T4 503)
-                if _should_exit_early():
-                    return
-
-                gpu_arg = None
-                session_name = self.default_session_name
-                hw_lbl = "CPU (T4降级·拆块)" if try_t4 else "CPU (多账号拆块)"
-                _set_shard(session_name=session_name, gpu=None, actual_hardware=hw_lbl)
-
-                remote_script = "content/waifu2x_bin/colab_waifu2x.py"
-                model_val = str(opts.get("model") or "realesr-animevideov3").strip()
-                model_url = str(opts.get("model_url") or "").strip()
-
-                def _connect_and_warm_cpu_worker(*, force_rebuild: bool = False, check_existing_warm: bool = True) -> None:
-                    nonlocal created_or_used, model_val, model_url
-                    if force_rebuild:
-                        with contextlib.suppress(Exception):
-                            self.adapter.stop_runtime(account=account, session_name=session_name)
-                        _set_shard(stage="retrying_worker")
-                        _log(f"🔄 正在为节点重建全新 CPU 运行时 {session_name} ...")
-                        self.adapter.create_runtime(account=account, session_name=session_name, gpu=None)
-                        _log(f"CPU 运行时 {session_name} 重建就绪。")
-                    elif check_existing_warm and _has_warm(session_name):
-                        _log(f"命中存活 CPU 热实例 {session_name}，立即加入动态 Tile 队列。")
-                    else:
-                        _log(f"正在分配 CPU 运行时 {session_name} ...")
-                        self.adapter.create_runtime(account=account, session_name=session_name, gpu=None)
-                        _log(f"CPU 运行时 {session_name} 已就绪。")
-                    created_or_used = True
-
-                    if t4_winner_ev.is_set() or pool.is_all_done() or cancel_ev.is_set() or self._stop_all.is_set():
-                        return
-
-                    # Upload engine script + optional custom weight, warm up persistent model cache ONCE
-                    _set_shard(stage="loading_tile_worker")
-                    self.adapter.upload_file(
-                        account=account,
-                        session_name=session_name,
-                        local_path=str(self.adapter.engine_script),
-                        remote_path=remote_script,
-                    )
-
-                    if custom_weight_local and Path(custom_weight_local).is_file():
-                        w_name = Path(custom_weight_local).name
-                        remote_w = f"content/waifu2x_models/{w_name}"
-                        self.adapter.upload_file(
-                            account=account,
-                            session_name=session_name,
-                            local_path=custom_weight_local,
-                            remote_path=remote_w,
-                        )
-                        model_val = f"/{remote_w}"
-                        model_url = ""
-
-                    _log(f"预热内核并常驻加载模型 ({model_url or model_val})...")
-                    prep_code = (
-                        "import importlib.util, json, os\n"
-                        "_p = '/content/waifu2x_bin/colab_waifu2x.py'\n"
-                        "_sig = (os.path.getsize(_p), os.path.getmtime(_p))\n"
-                        "if globals().get('_colab_waifu2x_sig') != _sig or '_colab_waifu2x_mod' not in globals():\n"
-                        "    _sp = importlib.util.spec_from_file_location('colab_waifu2x_rt', _p)\n"
-                        "    _m = importlib.util.module_from_spec(_sp)\n"
-                        "    _sp.loader.exec_module(_m)\n"
-                        "    _colab_waifu2x_mod = _m\n"
-                        "    _colab_waifu2x_sig = _sig\n"
-                        f"_res = _colab_waifu2x_mod.prepare_tile_worker_env(model={model_val!r}, model_url={model_url!r}, "
-                        f"device='cpu', denoise={bool(opts.get('denoise'))!r}, cpu_opt={str(opts.get('cpu_opt') or 'auto')!r}, "
-                        f"tile_size_spec={str(tile_size)!r}, tile_pad_spec={str(tile_pad)!r})\n"
-                        "print(json.dumps(_res, ensure_ascii=False))\n"
-                    )
-                    prep_res = self.adapter.exec_code(
-                        account=account,
-                        session_name=session_name,
-                        code=prep_code,
-                        gpu=None,
-                        timeout_sec=300.0,
-                    )
-                    prep_data = self._parse_last_json_line(str(prep_res.get("stdout") or ""))
-                    if not prep_data.get("ok"):
-                        raise BridgeAdapterError(self._format_exec_error(prep_res, "预热 Tile Worker 失败"))
-                    with scale_lock:
-                        if int(prep_data.get("native_scale") or 0) > 0:
-                            native_scale_box["scale"] = int(prep_data["native_scale"])
-
-                def _warm_with_auto_retry(*, start_force_rebuild: bool = False) -> None:
-                    max_setup_attempts = 3
-                    for attempt in range(1, max_setup_attempts + 1):
-                        if t4_winner_ev.is_set() or pool.is_all_done() or cancel_ev.is_set() or self._stop_all.is_set():
-                            return
-                        try:
-                            _connect_and_warm_cpu_worker(
-                                force_rebuild=(start_force_rebuild or attempt > 1),
-                                check_existing_warm=(attempt == 1 and not start_force_rebuild),
-                            )
-                            return
-                        except Exception as setup_exc:
-                            if self._is_unrecoverable_error(setup_exc) or attempt >= max_setup_attempts:
-                                raise
-                            wait_s = min(6.0, 2.0 * attempt)
-                            _set_shard(stage="retrying_worker")
-                            _log(
-                                f"⚠️ 节点连接/预热中断，{wait_s:.0f}s 后自动销毁旧实例并重连 "
-                                f"({attempt}/{max_setup_attempts - 1}): {setup_exc}"
-                            )
-                            cancel_ev.wait(wait_s)
-
-                _warm_with_auto_retry(start_force_rebuild=False)
-
-                if _should_exit_early():
-                    return
-
-                with active_cpu_lock:
-                    active_cpu_workers.add(account)
-                _log(f"✅ 模型常驻就绪 (倍率 {native_scale_box['scale']}x)，开始动态领取 Tile（每批 {micro_batch_size} 块）...")
-
-                # 3. Dynamic work-stealing Tile loop with automatic dead-kernel rebuild & retry
-                uploaded_items: set = set()
-                consec_errors = 0
-                node_recoveries = 0
-                max_node_recoveries = 3
-                remote_out_base = f"content/waifu2x_out/{job_id}_{account}_tiles"
-
-                while not (cancel_ev.is_set() or self._stop_all.is_set() or t4_winner_ev.is_set()):
-                    item_name, batch = pool.claim(account, micro_batch_size)
-                    if not batch or not item_name:
-                        if pool.has_pending_or_inflight() and not t4_winner_ev.is_set():
-                            cancel_ev.wait(1.5)
-                            continue
-                        break
-
-                    item_info = pool.get_item_info(item_name)
-                    remote_in = f"content/waifu2x_in/{job_id}/{item_name}"
-                    batch_tag = f"{item_info['tag']}_{batch[0]:04d}_{uuid.uuid4().hex[:5]}"
-                    remote_zip = f"{remote_out_base}/{batch_tag}.zip"
-                    local_zip = job_dir / f".tmp_tile_{account}_{batch_tag}.zip"
-
-                    try:
-                        if item_name not in uploaded_items:
-                            self.adapter.upload_file(
-                                account=account,
-                                session_name=session_name,
-                                local_path=str(item_info["local_path"]),
-                                remote_path=remote_in,
-                            )
-                            uploaded_items.add(item_name)
-
-                        _set_shard(
-                            stage="tile_computing",
-                            current_item=f"{item_name} (Tile {batch[0]+1}" + (f"~{batch[-1]+1}" if len(batch) > 1 else "") + f"/{item_info['total_tiles']})",
-                        )
-                        tile_code = (
-                            "import json\n"
-                            f"_res = _colab_waifu2x_mod.run_tile_subset_to_zip(image_path='/{remote_in}', "
-                            f"tile_indices={batch!r}, out_zip='/{remote_zip}', "
-                            f"model={model_val!r}, model_url={model_url!r}, device='cpu', "
-                            f"tile_size={tile_size!r}, tile_pad={tile_pad!r}, "
-                            f"denoise={bool(opts.get('denoise'))!r}, alpha_mode={str(opts.get('alpha_mode') or 'lanczos')!r}, "
-                            f"cpu_opt={str(opts.get('cpu_opt') or 'auto')!r})\n"
-                            "print(json.dumps(_res, ensure_ascii=False))\n"
-                        )
-                        t_b0 = time.perf_counter()
-                        exec_res = self.adapter.exec_code(
-                            account=account,
-                            session_name=session_name,
-                            code=tile_code,
-                            gpu=None,
-                            timeout_sec=600.0,
-                        )
-                        b_data = self._parse_last_json_line(str(exec_res.get("stdout") or ""))
-                        if not b_data.get("ok"):
-                            raise BridgeAdapterError(self._format_exec_error(exec_res, "云端 Tile 推理失败"))
-
-                        with scale_lock:
-                            if int(b_data.get("native_scale") or 0) > 0:
-                                native_scale_box["scale"] = int(b_data["native_scale"])
-
-                        self.adapter.download_file(
-                            account=account,
-                            session_name=session_name,
-                            remote_path=remote_zip,
-                            local_path=str(local_zip),
-                        )
-                        b_meta = extract_tile_batch_zip(local_zip, Path(str(item_info["tiles_dir"])))
-                        extracted = [int(i) for i in (b_meta.get("extracted_indices") or [])]
-                        missing = [i for i in batch if i not in extracted]
-                        if missing:
-                            pool.requeue(item_name, missing)
-                        if not extracted:
-                            raise BridgeAdapterError("下载的 Tile 批次包内无有效 PNG 数据")
-
-                        batch_elapsed = float(b_data.get("elapsed_sec") or (time.perf_counter() - t_b0))
-                        item_finished = pool.mark_completed(
-                            account,
-                            item_name,
-                            extracted,
-                            elapsed_sec=batch_elapsed,
-                        )
-                        consec_errors = 0
-                        _update_global_progress()
-
-                        if item_finished:
-                            snap_now = pool.snapshot(active_workers=1)
-                            self._stitch_and_finalize_item(
-                                job_id=job_id,
-                                item_info=item_info,
-                                tile_size=tile_size,
-                                native_scale=max(1, int(native_scale_box["scale"] or 4)),
-                                trigger_account=account,
-                                warm_session_name=session_name,
-                                warm_gpu=None,
-                                per_account_tiles=snap_now.get("per_account") or {},
-                                t_job_start=t_wave_start,
-                            )
-                            _update_global_progress()
-                    except Exception as batch_exc:
-                        pool.requeue(item_name, batch)
-                        if _should_exit_early():
-                            break
-                        if self._is_unrecoverable_error(batch_exc):
-                            raise
-                        consec_errors += 1
-                        node_recoveries += 1
-                        if node_recoveries <= max_node_recoveries and not (cancel_ev.is_set() or self._stop_all.is_set() or t4_winner_ev.is_set()):
-                            wait_s = min(8.0, 2.0 * node_recoveries)
-                            need_rebuild = self._is_dead_runtime_error(batch_exc) or consec_errors >= 2
-                            if need_rebuild:
-                                _set_shard(stage="retrying_worker")
-                                _log(
-                                    f"🔄 节点断连/实例失效，未完成 Tile {batch} 已退回队列，"
-                                    f"{wait_s:.0f}s 后自动重建 CPU 运行时继续 ({node_recoveries}/{max_node_recoveries}): {batch_exc}"
-                                )
-                                cancel_ev.wait(wait_s)
-                                uploaded_items.clear()
-                                _warm_with_auto_retry(start_force_rebuild=True)
-                                consec_errors = 0
-                            else:
-                                _log(
-                                    f"⚠️ Tile {batch} 临时波动，已放回队列并原地重试 "
-                                    f"({node_recoveries}/{max_node_recoveries}): {batch_exc}"
-                                )
-                                cancel_ev.wait(wait_s)
-                            continue
-                        _log(f"❌ 节点多次重连仍离线，未完成 Tile {batch} 已退回队列交由其他存活账号接手: {batch_exc}")
-                        raise
-                    finally:
-                        with contextlib.suppress(OSError):
-                            if local_zip.exists():
-                                local_zip.unlink()
-
-                if t4_winner_ev.is_set():
-                    _set_shard(state="done", stage="yielded_to_t4", progress_pct=100.0, eta_sec=0.0)
-                    _log(f"⚡ 节点 {t4_winner_box['account']} 已抢到 GPU T4 接管整图，本节点安全让位。")
-                elif cancel_ev.is_set() or self._stop_all.is_set():
-                    _set_shard(state="cancelled", stage="cancelled")
-                else:
-                    snap_end = pool.snapshot(active_workers=1)
-                    contrib = int(snap_end["per_account"].get(account, 0))
-                    _set_shard(
-                        state="done",
-                        stage="done",
-                        tiles_contributed=contrib,
-                        progress_pct=100.0,
-                        eta_sec=0.0,
-                    )
-                    _log(f"✅ 动态拆块协同完成（本节点累计贡献 {contrib} 块）。")
-            except Exception as exc:
-                _set_shard(state="error", stage="error", error=str(exc))
-                _log(f"分片出错: {exc}")
-                with errors_lock:
-                    errors.append(f"[{account}] {exc}")
-            finally:
-                with active_cpu_lock:
-                    active_cpu_workers.discard(account)
-                if created_or_used and (is_pro or not keep_free_warm):
-                    with contextlib.suppress(Exception):
-                        self.adapter.stop_runtime(account=account, session_name=session_name)
-                        reason = "Pro 防漏费策略" if is_pro else "未开启热保留"
-                        _log(f"已自动释放运行时 {session_name} ({reason})。")
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(accounts))) as executor:
-            futs = [executor.submit(_worker, acc) for acc in accounts]
-            for fut in concurrent.futures.as_completed(futs):
-                with contextlib.suppress(Exception):
-                    fut.result()
-
-        # If a T4 race winner unexpectedly failed before completing all items, fall back automatically to pure CPU wave!
-        if t4_winner_box.get("failed") and not force_cpu and not race_only and not (cancel_ev.is_set() or self._stop_all.is_set()):
-            with self._lock:
-                rem_items = [
-                    it for it in (self._jobs[job_id].get("inputs") or [])
-                    if it.get("status") != "done"
-                ]
-            if rem_items:
-                with self._lock:
-                    self._append_log_locked(
-                        self._jobs[job_id],
-                        f"🔄 T4 接管失败，自动启动纯 CPU 多账号动态 Tile 兜底波次（剩余 {len(rem_items)} 张）...",
-                    )
-                    self._save_job(self._jobs[job_id])
-                fallback_plan = {
-                    **tile_plan,
-                    "items_plan": [ip for ip in tile_plan["items_plan"] if ip["name"] in {x["name"] for x in rem_items}],
-                }
-                fallback_plan["total_tiles"] = sum(int(ip["total_tiles"]) for ip in fallback_plan["items_plan"])
-                return self._run_distributed_tile_wave(
-                    job_id=job_id,
-                    accounts=accounts,
-                    items=rem_items,
-                    tile_plan=fallback_plan,
-                    cancel_ev=cancel_ev,
-                    force_cpu=True,
-                )
-
-        # If all images are finished (e.g. surviving accounts picked up a dropped node's tiles), suppress single-node error noise
-        with self._lock:
-            all_done = all(it.get("status") == "done" for it in (self._jobs[job_id].get("inputs") or []))
-        return [] if all_done else errors
+        return TileWaveRunner(self).run_distributed_tile_wave(
+            job_id=job_id,
+            accounts=accounts,
+            items=items,
+            tile_plan=tile_plan,
+            cancel_ev=cancel_ev,
+            force_cpu=force_cpu,
+        )

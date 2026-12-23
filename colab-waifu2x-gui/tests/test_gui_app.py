@@ -775,6 +775,141 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
         self.assertEqual(reason2, "DRIVE_API_ENABLE_FAILED")
         self.assertEqual(len(sess2.posts), 1)
 
+    def test_colab_waifu2x_subprocess_calls_enforce_timeout(self) -> None:
+        import ast
+        import subprocess as _sp
+        import importlib.util
+
+        tool_root = Path(__file__).resolve().parents[1]
+        engine_path = tool_root.parent / "colab-bridge" / "examples" / "colab_waifu2x.py"
+        tree = ast.parse(engine_path.read_text(encoding="utf-8-sig"), filename=str(engine_path))
+        missing_timeout: list[int] = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "run"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+            ):
+                kw_names = {kw.arg for kw in node.keywords}
+                if "timeout" not in kw_names:
+                    missing_timeout.append(node.lineno)
+        self.assertEqual(missing_timeout, [], f"subprocess.run without timeout= at lines {missing_timeout}")
+
+        spec = importlib.util.spec_from_file_location("colab_waifu2x_mod", str(engine_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(hasattr(mod, "_run_subprocess_checked"))
+
+        orig_run = _sp.run
+        try:
+            def _raise_timeout(*args, **kwargs):
+                raise _sp.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 1))
+            mod.subprocess.run = _raise_timeout  # type: ignore[assignment]
+            with self.assertRaises(RuntimeError) as ctx:
+                mod._run_subprocess_checked(["dummy"], timeout_sec=12, stage="unit-test-stage")
+            self.assertIn("unit-test-stage", str(ctx.exception))
+            self.assertIn("12", str(ctx.exception))
+        finally:
+            mod.subprocess.run = orig_run  # type: ignore[assignment]
+
+    def test_launch_edge_app_includes_disable_component_update(self) -> None:
+        import main as gui_main
+
+        captured: dict = {}
+
+        class _FakeProc:
+            pid = 4321
+            def poll(self):
+                return None
+
+        orig_focus = gui_main.focus_existing_gui_window
+        orig_find = gui_main._find_chromium_browsers
+        orig_popen = gui_main.subprocess.Popen
+        orig_sleep = gui_main.time.sleep
+        try:
+            gui_main.focus_existing_gui_window = lambda: False  # type: ignore[assignment]
+            gui_main._find_chromium_browsers = lambda: [("edge", "C:\\fake\\msedge.exe", str(Path(__file__).resolve().parents[1] / "data" / "edge-profile"))]  # type: ignore[assignment]
+            gui_main.time.sleep = lambda _s: None  # type: ignore[assignment]
+
+            def _fake_popen(cmd, **kwargs):
+                captured["cmd"] = list(cmd)
+                captured["kwargs"] = dict(kwargs)
+                return _FakeProc()
+
+            gui_main.subprocess.Popen = _fake_popen  # type: ignore[assignment]
+            ok = gui_main.launch_edge_app("http://127.0.0.1:18765")
+            self.assertTrue(ok)
+            self.assertIn("--disable-component-update", captured["cmd"])
+            self.assertIn("--disable-background-networking", captured["cmd"])
+            self.assertNotIn("creationflags", captured["kwargs"])
+        finally:
+            gui_main.focus_existing_gui_window = orig_focus  # type: ignore[assignment]
+            gui_main._find_chromium_browsers = orig_find  # type: ignore[assignment]
+            gui_main.subprocess.Popen = orig_popen  # type: ignore[assignment]
+            gui_main.time.sleep = orig_sleep  # type: ignore[assignment]
+
+    def test_src_modules_zero_unused_imports_and_clean_cache_script(self) -> None:
+        import ast
+        import subprocess as _sp
+
+        tool_root = Path(__file__).resolve().parents[1]
+        src_dir = tool_root / "src"
+        unused_all: list[str] = []
+        for path in sorted(src_dir.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+            imports: dict[str, int] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        imports[a.asname or a.name.split(".")[0]] = node.lineno
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "__future__":
+                        continue
+                    for a in node.names:
+                        if a.name != "*":
+                            imports[a.asname or a.name] = node.lineno
+            used: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    used.add(node.id)
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    used.add(node.value.id)
+            for nm, ln in sorted(imports.items(), key=lambda x: x[1]):
+                if nm not in used:
+                    # Allow explicit re-exports in __all__
+                    if "__all__" in path.read_text(encoding="utf-8-sig") and f'"{nm}"' in path.read_text(encoding="utf-8-sig"):
+                        continue
+                    unused_all.append(f"{path.name}:{ln}:{nm}")
+        self.assertEqual(unused_all, [], f"Unused imports found: {unused_all}")
+
+        clean_script = tool_root / "scripts" / "clean-cache.ps1"
+        self.assertTrue(clean_script.is_file(), "Missing scripts/clean-cache.ps1")
+        proc = _sp.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(clean_script), "-DryRun"],
+            capture_output=True,
+            timeout=20,
+        )
+        out = proc.stdout.decode("utf-8", errors="replace") + proc.stderr.decode("utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0, f"clean-cache.ps1 -DryRun failed: {out}")
+        self.assertIn("DRY-RUN", out.upper())
+        for forbidden in ("Cookies", "Login Data", "Local Storage", "Sessions"):
+            self.assertNotIn(f"DELETE {forbidden}", out)
+
+    def test_modular_split_exports_and_router_wiring(self) -> None:
+        import job_store
+        import tile_wave_runner
+        import routes_accounts
+        import routes_jobs
+
+        self.assertTrue(callable(job_store.atomic_write_json))
+        self.assertTrue(callable(job_store.extract_bundle_safely))
+        self.assertTrue(hasattr(tile_wave_runner, "TileWaveRunner"))
+        self.assertTrue(callable(routes_accounts.build_accounts_router))
+        self.assertTrue(callable(routes_jobs.build_jobs_router))
+
 
 if __name__ == "__main__":
     unittest.main()

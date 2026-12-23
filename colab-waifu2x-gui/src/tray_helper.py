@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 
-def _start_taskbar_created_watcher(icon: Any, stop_event: threading.Event) -> None:
+def _start_taskbar_created_watcher(
+    icon: Any,
+    stop_event: threading.Event,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> None:
     """Listen for Win32 TaskbarCreated & WM_POWERBROADCAST and re-show tray icon cleanly."""
     if os.name != "nt":
         return
@@ -106,8 +110,10 @@ def _start_taskbar_created_watcher(icon: Any, stop_event: threading.Event) -> No
                     time.sleep(0.25)
             with contextlib.suppress(Exception):
                 user32.DestroyWindow(hwnd)
-        except Exception:
-            pass
+        except Exception as exc:
+            if callable(log_fn):
+                with contextlib.suppress(Exception):
+                    log_fn(f"托盘 TaskbarCreated 监听线程异常退出: {exc}")
 
     threading.Thread(target=_watcher, name="waifu2x-taskbar-sink", daemon=True).start()
 
@@ -172,7 +178,7 @@ def run_tray_main_loop(
                 icon.stop()
 
         threading.Thread(target=_watch_stop, daemon=True).start()
-        _start_taskbar_created_watcher(icon, stop_event)
+        _start_taskbar_created_watcher(icon, stop_event, log_fn=log_fn)
         icon.run()
     except Exception as exc:
         if callable(log_fn):

@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Local runtime data, logs & isolated browser profile
+data/
+logs/
+.env
+*.pid
+*.log

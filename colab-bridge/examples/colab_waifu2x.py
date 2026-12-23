@@ -691,6 +691,16 @@ def resolve_model_spec(model_key: str = "", model_url: str = "") -> Dict[str, An
     )
 
 
+def _run_subprocess_checked(cmd: Sequence[str], *, timeout_sec: float, stage: str) -> None:
+    """Run a subprocess with explicit timeout and actionable stage error on hang."""
+    try:
+        subprocess.run(list(cmd), check=True, timeout=float(timeout_sec))
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"[{stage}] 子进程执行超时（>{int(timeout_sec)}s），已强制终止以防云端算力卡死: {' '.join(str(x) for x in cmd[:6])}"
+        ) from exc
+
+
 def ensure_dependencies(install_missing: bool = True) -> Dict[str, Any]:
     """Ensure lightweight pure-CPU inference dependencies are installed (zero basicsr)."""
     required = [
@@ -708,7 +718,7 @@ def ensure_dependencies(install_missing: bool = True) -> Dict[str, Any]:
     if missing and install_missing:
         cmd = [sys.executable, "-m", "pip", "install", "-q", *missing]
         print(f"[setup] Installing missing packages: {', '.join(missing)}", flush=True)
-        subprocess.run(cmd, check=True)
+        _run_subprocess_checked(cmd, timeout_sec=300, stage="pip-install-core")
         installed = list(missing)
 
     return {"missing": missing, "installed": installed}
@@ -1948,10 +1958,10 @@ def load_face_restorer(
 
     if mode_key == "codeformer" and importlib.util.find_spec("spandrel_extra_arches") is None:
         print("[setup] Installing spandrel_extra_arches for CodeFormer ...", flush=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "spandrel_extra_arches"], check=True)
+        _run_subprocess_checked([sys.executable, "-m", "pip", "install", "-q", "spandrel_extra_arches"], timeout_sec=300, stage="pip-install-codeformer")
     if importlib.util.find_spec("cv2") is None:
         print("[setup] Installing opencv-python-headless for face detection ...", flush=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "opencv-python-headless"], check=True)
+        _run_subprocess_checked([sys.executable, "-m", "pip", "install", "-q", "opencv-python-headless"], timeout_sec=300, stage="pip-install-opencv")
 
     meta = FACE_RESTORE_MODELS[mode_key]
     weight_path = _download_file(meta["url"], models_dir / meta["filename"])
@@ -2217,9 +2227,10 @@ def _ensure_seedvr2_repo(models_dir: Path) -> Path:
     if not cli_py.is_file():
         repo_dir.parent.mkdir(parents=True, exist_ok=True)
         print("[seedvr2] Cloning ComfyUI-SeedVR2_VideoUpscaler standalone CLI ...", flush=True)
-        subprocess.run(
+        _run_subprocess_checked(
             ["git", "clone", "--depth", "1", "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git", str(repo_dir)],
-            check=True,
+            timeout_sec=180,
+            stage="seedvr2-git-clone",
         )
     req_pkgs = [
         ("einops", "einops"),
@@ -2233,7 +2244,7 @@ def _ensure_seedvr2_repo(models_dir: Path) -> Path:
     missing = [pkg for mod, pkg in req_pkgs if importlib.util.find_spec(mod) is None]
     if missing:
         print(f"[seedvr2] Installing dependencies: {', '.join(missing)} ...", flush=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=True)
+        _run_subprocess_checked([sys.executable, "-m", "pip", "install", "-q", *missing], timeout_sec=300, stage="seedvr2-pip-install")
     return cli_py
 
 
@@ -2306,8 +2317,9 @@ def run_seedvr2_image_upscale(
         ])
 
     try:
-        print(f"[seedvr2] Running: {' '.join(cmd)}", flush=True)
-        subprocess.run(cmd, check=True)
+        seedvr2_timeout = max(120, int(os.environ.get("WAIFU2X_SEEDVR2_TIMEOUT_SEC", "1800") or "1800"))
+        print(f"[seedvr2] Running (timeout={seedvr2_timeout}s): {' '.join(cmd)}", flush=True)
+        _run_subprocess_checked(cmd, timeout_sec=seedvr2_timeout, stage="seedvr2-cli-infer")
         produced = tmp_png if tmp_png.is_file() else next(tmp_out.rglob("*.png"), None)
         if produced is None or not produced.is_file():
             raise RuntimeError("SeedVR2 finished without generating an output PNG.")
@@ -2395,6 +2407,157 @@ def _resolve_script_path(script_spec: str, wait_sec: float = 5.0) -> Path:
     raise FileNotFoundError(f"colab_waifu2x.py script not found on disk (checked: {[str(c) for c in candidates]})")
 
 
+def _prepare_job_models(
+    cfg: Dict[str, Any],
+    *,
+    models_dir: Path,
+    device: str,
+    cpu_opt: str,
+) -> Dict[str, Any]:
+    """Load SR / denoise / face-restore models and resolve tile parameters for run_upscale_job."""
+    model_spec = resolve_model_spec(cfg.get("model", ""), cfg.get("model_url", ""))
+    is_seedvr2 = str(model_spec.get("backend") or "spandrel") == "seedvr2"
+
+    descriptor = None
+    denoise_desc = None
+    denoise_info = None
+    if is_seedvr2:
+        model_info = {
+            "model_key": model_spec.get("key", "seedvr2_3b_q4"),
+            "architecture": "SeedVR2-3B",
+            "arch_family": "generative_seedvr2",
+            "profile_label": ARCH_PROFILES["generative_seedvr2"]["label"],
+            "native_scale": int(model_spec.get("scale_hint") or 4),
+            "device": device,
+            "dit_model": model_spec.get("dit_model", "seedvr2_ema_3b-Q4_K_M.gguf"),
+            "cache_hit": False,
+        }
+        tile_size, tile_pad, tile_batch = 512, 64, 1
+    else:
+        descriptor, model_info = load_spandrel_descriptor(model_spec, models_dir, device=device, cpu_opt=cpu_opt)
+        tile_size, tile_pad, tile_batch = resolve_auto_tile_params(
+            device=device,
+            tile_size_spec=cfg.get("tile_size", "auto"),
+            tile_pad_spec=cfg.get("tile_pad", "auto"),
+            tile_batch_spec=cfg.get("tile_batch", "auto"),
+            vram_gb=float(model_info.get("vram_gb") or 0.0),
+            arch_family=str(model_info.get("arch_family") or "fast_conv"),
+        )
+        if cfg.get("denoise") and model_info.get("model_key") != "scunet_color_real_psnr":
+            dn_spec = resolve_model_spec("scunet_color_real_psnr")
+            denoise_desc, denoise_info = load_spandrel_descriptor(dn_spec, models_dir, device=device, cpu_opt=cpu_opt)
+
+    face_mode = str(cfg.get("face_restore") or "none").strip().lower()
+    face_fidelity = float(cfg.get("face_fidelity") if cfg.get("face_fidelity") is not None else 0.7)
+    face_desc = None
+    face_info = None
+    if face_mode in FACE_RESTORE_MODELS:
+        face_desc, face_info = load_face_restorer(face_mode, models_dir, device=device)
+
+    return {
+        "model_spec": model_spec,
+        "is_seedvr2": is_seedvr2,
+        "descriptor": descriptor,
+        "model_info": model_info,
+        "denoise_desc": denoise_desc,
+        "denoise_info": denoise_info,
+        "tile_size": tile_size,
+        "tile_pad": tile_pad,
+        "tile_batch": tile_batch,
+        "face_mode": face_mode,
+        "face_fidelity": face_fidelity,
+        "face_desc": face_desc,
+        "face_info": face_info,
+    }
+
+
+def _dispatch_single_image(
+    img_path: Path,
+    *,
+    cfg: Dict[str, Any],
+    models_dir: Path,
+    device: str,
+    bundle: Dict[str, Any],
+    on_tile_progress: Any,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Run SR (SeedVR2 or Spandrel) + optional face restoration for a single image."""
+    from PIL import Image
+
+    if bundle["is_seedvr2"]:
+        up_im, im_meta = run_seedvr2_image_upscale(
+            img_path,
+            model_spec=bundle["model_spec"],
+            models_dir=models_dir,
+            device=device,
+            out_scale=cfg.get("out_scale"),
+            max_out_edge=int(cfg.get("max_out_edge", 0) or 0),
+        )
+    else:
+        with Image.open(img_path) as raw_im:
+            raw_im.load()
+            up_im, im_meta = upscale_pil_image(
+                raw_im,
+                descriptor=bundle["descriptor"],
+                model_info=bundle["model_info"],
+                denoise_descriptor=bundle["denoise_desc"],
+                denoise_info=bundle["denoise_info"],
+                out_scale=cfg.get("out_scale"),
+                tile_size=bundle["tile_size"],
+                tile_pad=bundle["tile_pad"],
+                tile_batch_size=bundle["tile_batch"],
+                alpha_mode=cfg.get("alpha_mode", "lanczos"),
+                max_out_edge=int(cfg.get("max_out_edge", 0) or 0),
+                on_tile_progress=on_tile_progress,
+            )
+
+    if bundle["face_desc"] is not None and bundle["face_info"] is not None:
+        up_im, n_faces = restore_faces_in_pil_image(
+            up_im,
+            face_descriptor=bundle["face_desc"],
+            face_info=bundle["face_info"],
+            fidelity=bundle["face_fidelity"],
+        )
+        im_meta["faces_restored"] = n_faces
+        im_meta["face_restore_mode"] = bundle["face_mode"]
+    return up_im, im_meta
+
+
+def _finalize_job_artifacts(
+    cfg: Dict[str, Any],
+    *,
+    out_dir: Path,
+    out_files: List[Path],
+    summary: Dict[str, Any],
+) -> Path:
+    """Write manifest.json, optionally back it up to Drive, pack output zip, and clean managed input."""
+    manifest_path = out_dir / "manifest.json"
+    _write_json_atomic(manifest_path, summary)
+    if str(cfg.get("drive_token") or "").strip() and str(cfg.get("drive_folder_id") or "").strip():
+        with contextlib.suppress(Exception):
+            _drive_upload_file_multipart(
+                manifest_path,
+                folder_id=str(cfg.get("drive_folder_id") or "").strip(),
+                access_token=str(cfg.get("drive_token") or "").strip(),
+                quota_project=str(cfg.get("drive_quota_project") or "").strip(),
+                mime_type="application/json",
+            )
+    bundle_path = create_output_bundle(out_dir, out_files, bundle_name=cfg.get("bundle_name", "waifu2x_bundle.zip"))
+    summary["manifest_path"] = str(manifest_path)
+    summary["bundle_path"] = str(bundle_path)
+    summary["bundle_bytes"] = bundle_path.stat().st_size
+
+    if cfg.get("cleanup_input"):
+        managed_root = Path(cfg.get("managed_in_dir", "/content/waifu2x_in")).resolve()
+        src_cand = Path(cfg.get("input", "")).resolve()
+        if src_cand.exists() and src_cand.is_relative_to(managed_root) and src_cand != managed_root:
+            with contextlib.suppress(OSError):
+                if src_cand.is_dir():
+                    shutil.rmtree(src_cand)
+                else:
+                    src_cand.unlink()
+    return bundle_path
+
+
 def run_upscale_job(cfg: Dict[str, Any], *, write_status: bool = True) -> Dict[str, Any]:
     """Execute end-to-end pure-CPU (or GPU) image upscaling job with live status.json updates."""
     _configure_quiet_logging()
@@ -2444,52 +2607,15 @@ def run_upscale_job(cfg: Dict[str, Any], *, write_status: bool = True) -> Dict[s
         state["cpu_threads"] = threads
         _flush_status()
 
-        model_spec = resolve_model_spec(cfg.get("model", ""), cfg.get("model_url", ""))
-        is_seedvr2 = str(model_spec.get("backend") or "spandrel") == "seedvr2"
-
-        descriptor = None
-        denoise_desc = None
-        denoise_info = None
-        if is_seedvr2:
-            model_info = {
-                "model_key": model_spec.get("key", "seedvr2_3b_q4"),
-                "architecture": "SeedVR2-3B",
-                "arch_family": "generative_seedvr2",
-                "profile_label": ARCH_PROFILES["generative_seedvr2"]["label"],
-                "native_scale": int(model_spec.get("scale_hint") or 4),
-                "device": device,
-                "dit_model": model_spec.get("dit_model", "seedvr2_ema_3b-Q4_K_M.gguf"),
-                "cache_hit": False,
-            }
-            tile_size, tile_pad, tile_batch = 512, 64, 1
-        else:
-            descriptor, model_info = load_spandrel_descriptor(model_spec, models_dir, device=device, cpu_opt=cpu_opt)
-            tile_size, tile_pad, tile_batch = resolve_auto_tile_params(
-                device=device,
-                tile_size_spec=cfg.get("tile_size", "auto"),
-                tile_pad_spec=cfg.get("tile_pad", "auto"),
-                tile_batch_spec=cfg.get("tile_batch", "auto"),
-                vram_gb=float(model_info.get("vram_gb") or 0.0),
-                arch_family=str(model_info.get("arch_family") or "fast_conv"),
-            )
-            if cfg.get("denoise") and model_info.get("model_key") != "scunet_color_real_psnr":
-                dn_spec = resolve_model_spec("scunet_color_real_psnr")
-                denoise_desc, denoise_info = load_spandrel_descriptor(dn_spec, models_dir, device=device, cpu_opt=cpu_opt)
-
-        face_mode = str(cfg.get("face_restore") or "none").strip().lower()
-        face_fidelity = float(cfg.get("face_fidelity") if cfg.get("face_fidelity") is not None else 0.7)
-        face_desc = None
-        face_info = None
-        if face_mode in FACE_RESTORE_MODELS:
-            face_desc, face_info = load_face_restorer(face_mode, models_dir, device=device)
+        bundle = _prepare_job_models(cfg, models_dir=models_dir, device=device, cpu_opt=cpu_opt)
+        model_info = bundle["model_info"]
+        denoise_info = bundle["denoise_info"]
 
         inputs, tmp_extract = resolve_image_inputs(cfg.get("input", ""), extract_root=out_dir)
         state["stage"] = "upscaling"
         state["total_items"] = len(inputs)
         state["model"] = model_info
         _flush_status()
-
-        from PIL import Image
 
         results: List[Dict[str, Any]] = []
         out_files: List[Path] = []
@@ -2519,42 +2645,14 @@ def run_upscale_job(cfg: Dict[str, Any], *, write_status: bool = True) -> Dict[s
                     state["eta_sec"] = round(max(0.0, loop_elapsed * (1.0 - frac) / frac), 1)
                 _flush_status()
 
-            if is_seedvr2:
-                up_im, im_meta = run_seedvr2_image_upscale(
-                    img_path,
-                    model_spec=model_spec,
-                    models_dir=models_dir,
-                    device=device,
-                    out_scale=cfg.get("out_scale"),
-                    max_out_edge=int(cfg.get("max_out_edge", 0) or 0),
-                )
-            else:
-                with Image.open(img_path) as raw_im:
-                    raw_im.load()
-                    up_im, im_meta = upscale_pil_image(
-                        raw_im,
-                        descriptor=descriptor,
-                        model_info=model_info,
-                        denoise_descriptor=denoise_desc,
-                        denoise_info=denoise_info,
-                        out_scale=cfg.get("out_scale"),
-                        tile_size=tile_size,
-                        tile_pad=tile_pad,
-                        tile_batch_size=tile_batch,
-                        alpha_mode=cfg.get("alpha_mode", "lanczos"),
-                        max_out_edge=int(cfg.get("max_out_edge", 0) or 0),
-                        on_tile_progress=_on_tile,
-                    )
-
-            if face_desc is not None and face_info is not None:
-                up_im, n_faces = restore_faces_in_pil_image(
-                    up_im,
-                    face_descriptor=face_desc,
-                    face_info=face_info,
-                    fidelity=face_fidelity,
-                )
-                im_meta["faces_restored"] = n_faces
-                im_meta["face_restore_mode"] = face_mode
+            up_im, im_meta = _dispatch_single_image(
+                img_path,
+                cfg=cfg,
+                models_dir=models_dir,
+                device=device,
+                bundle=bundle,
+                on_tile_progress=_on_tile,
+            )
 
             dest_path, fmt = _resolve_output_path(
                 img_path,
@@ -2615,32 +2713,7 @@ def run_upscale_job(cfg: Dict[str, Any], *, write_status: bool = True) -> Dict[s
             "drive_folder_id": str(cfg.get("drive_folder_id") or ""),
             "items": results,
         }
-        manifest_path = out_dir / "manifest.json"
-        _write_json_atomic(manifest_path, summary)
-        if str(cfg.get("drive_token") or "").strip() and str(cfg.get("drive_folder_id") or "").strip():
-            with contextlib.suppress(Exception):
-                _drive_upload_file_multipart(
-                    manifest_path,
-                    folder_id=str(cfg.get("drive_folder_id") or "").strip(),
-                    access_token=str(cfg.get("drive_token") or "").strip(),
-                    quota_project=str(cfg.get("drive_quota_project") or "").strip(),
-                    mime_type="application/json",
-                )
-        bundle_path = create_output_bundle(out_dir, out_files, bundle_name=cfg.get("bundle_name", "waifu2x_bundle.zip"))
-        summary["manifest_path"] = str(manifest_path)
-        summary["bundle_path"] = str(bundle_path)
-        summary["bundle_bytes"] = bundle_path.stat().st_size
-
-        # Optional safe cleanup of managed input directory
-        if cfg.get("cleanup_input"):
-            managed_root = Path(cfg.get("managed_in_dir", "/content/waifu2x_in")).resolve()
-            src_cand = Path(cfg.get("input", "")).resolve()
-            if src_cand.exists() and src_cand.is_relative_to(managed_root) and src_cand != managed_root:
-                with contextlib.suppress(OSError):
-                    if src_cand.is_dir():
-                        shutil.rmtree(src_cand)
-                    else:
-                        src_cand.unlink()
+        bundle_path = _finalize_job_artifacts(cfg, out_dir=out_dir, out_files=out_files, summary=summary)
 
         state["state"] = "done"
         state["stage"] = "completed"
