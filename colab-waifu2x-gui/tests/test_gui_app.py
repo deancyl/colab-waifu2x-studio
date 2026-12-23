@@ -853,6 +853,7 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
 
     def test_src_modules_zero_unused_imports_and_clean_cache_script(self) -> None:
         import ast
+        import shutil
         import subprocess as _sp
 
         tool_root = Path(__file__).resolve().parents[1]
@@ -887,16 +888,23 @@ class TestGuiCoreAndSecurity(unittest.TestCase):
 
         clean_script = tool_root / "scripts" / "clean-cache.ps1"
         self.assertTrue(clean_script.is_file(), "Missing scripts/clean-cache.ps1")
-        proc = _sp.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(clean_script), "-DryRun"],
-            capture_output=True,
-            timeout=20,
-        )
-        out = proc.stdout.decode("utf-8", errors="replace") + proc.stderr.decode("utf-8", errors="replace")
-        self.assertEqual(proc.returncode, 0, f"clean-cache.ps1 -DryRun failed: {out}")
-        self.assertIn("DRY-RUN", out.upper())
-        for forbidden in ("Cookies", "Login Data", "Local Storage", "Sessions"):
-            self.assertNotIn(f"DELETE {forbidden}", out)
+        script_txt = clean_script.read_text(encoding="utf-8-sig")
+        self.assertIn("ProtectedKeywords", script_txt)
+        self.assertIn("Cookies", script_txt)
+        self.assertIn("Login Data", script_txt)
+
+        ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+        if ps_exe:
+            proc = _sp.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(clean_script), "-DryRun"],
+                capture_output=True,
+                timeout=20,
+            )
+            out = proc.stdout.decode("utf-8", errors="replace") + proc.stderr.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, f"clean-cache.ps1 -DryRun failed: {out}")
+            self.assertIn("DRY-RUN", out.upper())
+            for forbidden in ("Cookies", "Login Data", "Local Storage", "Sessions"):
+                self.assertNotIn(f"DELETE {forbidden}", out)
 
     def test_modular_split_exports_and_router_wiring(self) -> None:
         import job_store
